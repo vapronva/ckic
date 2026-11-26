@@ -29,7 +29,13 @@ data:
         format json
       }
       grace_period 10s
+      {{- with .issuer }}
+      cert_issuer acme {
+        {{- . | trim | nindent 8 }}
+      }
+      {{- else }}
       cert_issuer acme
+      {{- end }}
       acme_ca https://acme-v02.api.letsencrypt.org/directory
       servers {
         max_header_size 5MB

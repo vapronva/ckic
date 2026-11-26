@@ -110,6 +110,7 @@ loadBalancer:
 caddyConfig:
   debug: true
   servers: ""
+  issuer: ""
   global: |
     email {env.ACME_EMAIL}
     acme_dns powerdns {env.POWERDNS_SERVER_URL} {env.POWERDNS_API_TOKEN}
