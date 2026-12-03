@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -131,7 +132,11 @@ func (a *Admin) do(req *http.Request) ([]byte, error) {
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		return body, nil
 	}
-	failure := fmt.Sprintf("caddy %s returned HTTP %d: %s", req.URL.Path, resp.StatusCode, body[:min(len(body), errorBodyLimit)])
+	detail := string(body)
+	if a.originKey != "" {
+		detail = strings.ReplaceAll(detail, a.originKey, "<redacted>")
+	}
+	failure := fmt.Sprintf("caddy %s returned HTTP %d: %s", req.URL.Path, resp.StatusCode, detail[:min(len(detail), errorBodyLimit)])
 	if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
 		return nil, fmt.Errorf("%w: %s", ErrConfigRejected, failure)
 	}

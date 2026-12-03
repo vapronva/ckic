@@ -2,6 +2,15 @@
 
 > Amateur Kubernetes operator that runs a dedicated [Caddy](https://caddyserver.com) instance on every selected node and keeps each instance's configuration continuously in sync.
 
+## Operating
+
+Run CKIC in a dedicated namespace. The manager owns the `caddy-<node>` Deployments, load balancer Services and pre-pull pods there, and a foreign object under one of those names is overwritten or stalls that node. \
+The chart defaults are my cluster's, with PowerDNS for ACME and volume claims that already exist, so override `config` and `caddyConfig`.
+
+A labelled external ConfigMap from any namespace is merged into every Caddy's configuration unless `config.external.allowNamespaces` narrows the set. \
+Port 2019 is Caddy's admin API and can replace the whole configuration, so set `config.caddyAdminOriginKey` and restrict the port to the manager and the kubelet probes. \
+The manager reverts edits to the boot ConfigMap, and a rejected configuration has to be fixed in the ConfigMap it came from.
+
 ## Technical Structure
 
 ```mermaid

@@ -95,18 +95,15 @@ func (o DeployOptions) Validate() error {
 	if len(o.EnvSecretKeys) > 0 && o.EnvSecretName == "" {
 		return fmt.Errorf("environment keys %q require an environment secret", o.EnvSecretKeys)
 	}
-	for _, optional := range []struct {
-		kind, name string
-		check      func(string) []string
-	}{
-		{"environment secret name", o.EnvSecretName, content.IsDNS1123Subdomain},
-		{"data PVC name", o.DataVolumePVC, content.IsDNS1123Subdomain},
-		{"config PVC name", o.ConfigVolumePVC, content.IsDNS1123Subdomain},
+	for _, optional := range []struct{ kind, name string }{
+		{"environment secret name", o.EnvSecretName},
+		{"data PVC name", o.DataVolumePVC},
+		{"config PVC name", o.ConfigVolumePVC},
 	} {
 		if optional.name == "" {
 			continue
 		}
-		if err := ValidateName(optional.kind, optional.name, optional.check); err != nil {
+		if err := ValidateName(optional.kind, optional.name, content.IsDNS1123Subdomain); err != nil {
 			return err
 		}
 	}

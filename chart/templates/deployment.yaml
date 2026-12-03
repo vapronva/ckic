@@ -4,6 +4,9 @@
 {{- if and .Values.config.useHostNetwork (not .Values.config.caddyAdminOriginKey) }}
 {{- fail "config.useHostNetwork exposes Caddy's admin API on every node address; set config.caddyAdminOriginKey" }}
 {{- end }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
+{{- fail "replicaCount above 1 needs leaderElection.enabled; without it every replica reconciles and rollouts stop being one node at a time" }}
+{{- end }}
 ---
 kind: Deployment
 apiVersion: apps/v1

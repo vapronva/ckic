@@ -26,6 +26,7 @@ include:
   - component: $CI_SERVER_FQDN/ci/golang/build-binaries@2
     inputs:
       working_dir: cmd/manager
+      binary_name: ckic-manager
   - component: $CI_SERVER_FQDN/ci/helm-chart/lint@1
     inputs:
       job_name: validate + lint (helm chart)
@@ -36,11 +37,6 @@ include:
       job_name: publish helm chart to gitlab registry
       charts_glob: chart
       lint_job_name: validate + lint (helm chart)
-
-compile binaries:
-  script:
-    - build_binary "ckic-manager-$VERSION" linux amd64
-    - build_binary "ckic-manager-$VERSION" linux arm64
 
 .chart build and publish rules: &chart-build-and-publish-rules
   rules:

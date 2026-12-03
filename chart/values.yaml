@@ -10,7 +10,7 @@ updateStrategy:
 image:
   repository: docker.horse
   image: vapronva/ckic/manager
-  tag: 0.42.2
+  tag: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

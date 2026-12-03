@@ -27,7 +27,7 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 		{"load failure", `{"result":` + reachable + `}`, 200, 400, true, 1, true, true},
 		{"load unavailable", `{"result":` + reachable + `}`, 200, 503, true, 1, true, false},
 		{"adapt failure", `{"error":"bad config"}`, 400, 200, true, 0, true, true},
-		{"origin refused", `{"error":"client is not allowed to access from origin"}`, 403, 200, true, 0, true, true},
+		{"origin refused", `{"error":"client is not allowed to access from origin 'http://key.caddy-admin-api.ckic.cmld.ru'"}`, 403, 200, true, 0, true, true},
 		{"missing result", `{"warnings":[]}`, 200, 200, true, 0, true, false},
 		{"null result", `{"result":null}`, 200, 200, true, 0, true, true},
 		{"admin on loopback", `{"result":{"apps":{}}}`, 200, 200, true, 0, true, true},
@@ -82,6 +82,9 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 			}
 			if loads.Load() != test.wantLoads {
 				t.Fatalf("loads = %d, want %d", loads.Load(), test.wantLoads)
+			}
+			if err != nil && strings.Contains(err.Error(), "key") {
+				t.Fatalf("error leaked the admin origin key: %v", err)
 			}
 			if test.loadStatus == http.StatusBadRequest && (err == nil || !strings.Contains(err.Error(), "400")) {
 				t.Fatalf("load failure status was lost: %v", err)
