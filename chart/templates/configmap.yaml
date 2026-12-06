@@ -28,7 +28,7 @@ data:
         output stdout
         format json
       }
-      grace_period 10s
+      grace_period {{ .gracePeriod }}
       {{- with .issuer }}
       cert_issuer acme {
         {{- . | trim | nindent 8 }}

@@ -109,6 +109,7 @@ loadBalancer:
 
 caddyConfig:
   debug: true
+  gracePeriod: 10s
   servers: ""
   issuer: ""
   global: |
