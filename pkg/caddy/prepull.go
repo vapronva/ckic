@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	prePullContainerName = "prepull"
-	prePullRunAsID       = int64(1000)
+	annotationPrePullImage = "ckic.cmld.ru/prepull-image"
+	prePullContainerName   = "prepull"
+	prePullRunAsID         = int64(1000)
 )
 
 func CreatePrePullPod(ctx context.Context, opts DeployOptions, nodeName string) error {
@@ -40,6 +41,13 @@ func checkPrePullPodOwned(ctx context.Context, opts DeployOptions, nodeName stri
 	return nil
 }
 
+func PrePullTarget(pod *corev1.Pod) string {
+	if requested := pod.Annotations[annotationPrePullImage]; requested != "" {
+		return requested
+	}
+	return PrePullPodImage(pod)
+}
+
 func PrePullPodImage(pod *corev1.Pod) string {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == prePullContainerName {
@@ -50,7 +58,7 @@ func PrePullPodImage(pod *corev1.Pod) string {
 }
 
 func IsPrePullPod(pod *corev1.Pod, nodeName string) bool {
-	return pod.Name == PrePullPodName(nodeName) && labels.SelectorFromSet(prePullLabels(nodeName)).Matches(labels.Set(pod.Labels))
+	return pod.Name == PrePullPodName(nodeName) && labels.ValidatedSetSelector(prePullLabels(nodeName)).Matches(labels.Set(pod.Labels))
 }
 
 func DeletePrePullPod(ctx context.Context, opts DeployOptions, pod *corev1.Pod) error {
@@ -65,7 +73,7 @@ func DeletePrePullPod(ctx context.Context, opts DeployOptions, pod *corev1.Pod) 
 }
 
 func deletePrePullPods(ctx context.Context, opts DeployOptions, nodeName string) error {
-	selector := labels.SelectorFromSet(prePullLabels(nodeName)).String()
+	selector := labels.Set(prePullLabels(nodeName)).String()
 	owned, err := opts.Clientset.CoreV1().Pods(opts.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return fmt.Errorf("failed to list pre-pull pods for node %s: %w", nodeName, err)
@@ -81,9 +89,10 @@ func deletePrePullPods(ctx context.Context, opts DeployOptions, nodeName string)
 func prePullPod(opts DeployOptions, nodeName string) *corev1.Pod {
 	nodeRequirement := corev1.NodeSelectorRequirement{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}
 	return &corev1.Pod{
-		Name:      PrePullPodName(nodeName),
-		Namespace: opts.Namespace,
-		Labels:    prePullLabels(nodeName),
+		Name:        PrePullPodName(nodeName),
+		Namespace:   opts.Namespace,
+		Labels:      prePullLabels(nodeName),
+		Annotations: map[string]string{annotationPrePullImage: opts.CaddyImage},
 		Spec: corev1.PodSpec{
 			Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{

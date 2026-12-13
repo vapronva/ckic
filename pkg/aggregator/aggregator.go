@@ -34,25 +34,25 @@ type Snapshot struct {
 	Revision  uint64
 }
 
-type mergeResult struct {
-	snapshot   Snapshot
-	isLoadable bool
+type bootSnapshot struct {
+	caddyfile string
+	hash      string
+	revision  uint64
 }
 
 type Aggregator struct {
-	mu               sync.Mutex
-	base             string
-	hasBase          bool
-	revision         uint64
-	merged           *mergeResult
-	accepted         string
-	acceptedRevision uint64
-	externals        map[string]string
-	clientset        kubernetes.Interface
-	namespace        string
-	mirrorName       string
-	bootstrap        string
-	enqueue          func()
+	mu         sync.Mutex
+	base       string
+	hasBase    bool
+	revision   uint64
+	merged     *Snapshot
+	accepted   bootSnapshot
+	externals  map[string]string
+	clientset  kubernetes.Interface
+	namespace  string
+	mirrorName string
+	bootstrap  string
+	enqueue    func()
 }
 
 func New(
@@ -95,19 +95,22 @@ func (a *Aggregator) UpdateBase(base string) {
 }
 
 func (a *Aggregator) SetExternal(source, fragment string) {
+	fragment = strings.TrimSpace(fragment)
 	a.update(func() bool {
-		changed := a.externals[source] != fragment
-		a.externals[source] = fragment
-		return changed
+		if a.externals[source] == fragment {
+			return false
+		}
+		if fragment == "" {
+			delete(a.externals, source)
+		} else {
+			a.externals[source] = fragment
+		}
+		return true
 	})
 }
 
 func (a *Aggregator) RemoveExternal(source string) {
-	a.update(func() bool {
-		_, changed := a.externals[source]
-		delete(a.externals, source)
-		return changed
-	})
+	a.SetExternal(source, "")
 }
 
 func (a *Aggregator) CurrentMerged() (Snapshot, bool) {
@@ -118,23 +121,26 @@ func (a *Aggregator) CurrentMerged() (Snapshot, bool) {
 		if err != nil {
 			log.Warn().Err(err).Uint64("revision", a.revision).Msg("No loadable Caddy configuration; keeping the last loaded one until a ConfigMap changes")
 		}
-		a.merged = &mergeResult{snapshot: snapshot, isLoadable: err == nil}
+		a.merged = &snapshot
 	}
-	return a.merged.snapshot, a.merged.isLoadable
+	return *a.merged, a.merged.Digest != ""
 }
 
 func (a *Aggregator) merge() (Snapshot, error) {
 	if !a.hasBase {
 		return Snapshot{}, errors.New("base ConfigMap has not supplied a Caddyfile")
 	}
-	parts := []string{a.base}
+	parts := make([]string, 1, 2+7*len(a.externals))
+	parts[0] = a.base
 	if !strings.HasSuffix(a.base, "\n") {
 		parts = append(parts, "\n")
 	}
 	for _, source := range slices.Sorted(maps.Keys(a.externals)) {
-		if fragment := strings.TrimSpace(a.externals[source]); fragment != "" {
-			parts = append(parts, "\n\n# ---- Begin external from "+source+" ----\n", fragment, "\n# ---- End external from "+source+" ----\n")
-		}
+		parts = append(parts,
+			"\n\n# ---- Begin external from ", source, " ----\n",
+			a.externals[source],
+			"\n# ---- End external from ", source, " ----\n",
+		)
 	}
 	size := 0
 	for _, part := range parts {
@@ -151,13 +157,17 @@ func (a *Aggregator) merge() (Snapshot, error) {
 func (a *Aggregator) InitializeMirror(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, mirrorPublishTimeout)
 	defer cancel()
-	mirror, err := a.readMirror(ctx)
-	if err != nil {
-		return err
+	mirror, err := a.clientset.CoreV1().ConfigMaps(a.namespace).Get(ctx, a.mirrorName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to read boot ConfigMap %s: %w", a.mirrorName, err)
 	}
-	accepted := mirror.Data[caddy.CaddyfileKey]
-	if mirror.Annotations[annotationSnapshotHash] != a.snapshotHash(accepted) {
-		accepted = a.bootstrap
+	var accepted bootSnapshot
+	if err == nil {
+		accepted.caddyfile = mirror.Data[caddy.CaddyfileKey]
+		accepted.hash = mirror.Annotations[annotationSnapshotHash]
+	}
+	if accepted.caddyfile == "" || accepted.hash != a.snapshotHash(accepted.caddyfile) {
+		accepted = bootSnapshot{caddyfile: a.bootstrap, hash: a.snapshotHash(a.bootstrap)}
 		if err := a.publishMirror(ctx, accepted); err != nil {
 			return err
 		}
@@ -174,23 +184,17 @@ func (a *Aggregator) snapshotHash(caddyfile string) string {
 	return hex.EncodeToString(digest[:8])
 }
 
-func (a *Aggregator) readMirror(ctx context.Context) (*corev1.ConfigMap, error) {
-	mirror, err := a.clientset.CoreV1().ConfigMaps(a.namespace).Get(ctx, a.mirrorName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return &corev1.ConfigMap{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to read boot ConfigMap %s: %w", a.mirrorName, err)
-	}
-	return mirror, nil
-}
-
 func (a *Aggregator) IsMirrorCurrent(mirror *corev1.ConfigMap) bool {
-	caddyfile := mirror.Data[caddy.CaddyfileKey]
-	return caddyfile == a.currentAccepted() && mirror.Annotations[annotationSnapshotHash] == a.snapshotHash(caddyfile)
+	accepted := a.currentAccepted()
+	for key, value := range caddy.BootConfigLabels() {
+		if mirror.Labels[key] != value {
+			return false
+		}
+	}
+	return mirror.Annotations[annotationSnapshotHash] == accepted.hash && mirror.Data[caddy.CaddyfileKey] == accepted.caddyfile
 }
 
-func (a *Aggregator) currentAccepted() string {
+func (a *Aggregator) currentAccepted() bootSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.accepted
@@ -199,27 +203,26 @@ func (a *Aggregator) currentAccepted() string {
 func (a *Aggregator) Accept(snapshot Snapshot) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if snapshot.Revision <= a.acceptedRevision {
+	if snapshot.Revision <= a.accepted.revision {
 		return false
 	}
-	a.accepted = snapshot.Caddyfile
-	a.acceptedRevision = snapshot.Revision
+	a.accepted = bootSnapshot{caddyfile: snapshot.Caddyfile, hash: a.snapshotHash(snapshot.Caddyfile), revision: snapshot.Revision}
 	return true
 }
 
 func (a *Aggregator) PublishMirror(ctx context.Context) error {
 	accepted := a.currentAccepted()
-	if accepted == "" {
+	if accepted.caddyfile == "" {
 		return fmt.Errorf("boot ConfigMap %s has not been initialized", a.mirrorName)
 	}
 	return a.publishMirror(ctx, accepted)
 }
 
-func (a *Aggregator) publishMirror(ctx context.Context, accepted string) error {
+func (a *Aggregator) publishMirror(ctx context.Context, accepted bootSnapshot) error {
 	apply := corev1ac.ConfigMap(a.mirrorName, a.namespace).
 		WithLabels(caddy.BootConfigLabels()).
-		WithAnnotations(map[string]string{annotationSnapshotHash: a.snapshotHash(accepted)}).
-		WithData(map[string]string{caddy.CaddyfileKey: accepted})
+		WithAnnotations(map[string]string{annotationSnapshotHash: accepted.hash}).
+		WithData(map[string]string{caddy.CaddyfileKey: accepted.caddyfile})
 	ctx, cancel := context.WithTimeout(ctx, mirrorPublishTimeout)
 	defer cancel()
 	if _, err := a.clientset.CoreV1().ConfigMaps(a.namespace).Apply(

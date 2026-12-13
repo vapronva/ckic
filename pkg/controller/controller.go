@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -16,7 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
-	"k8s.io/client-go/informers"
+	appsinformers "k8s.io/client-go/informers/apps/v1"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
@@ -59,23 +61,21 @@ type pushRecord struct {
 }
 
 type Controller struct {
-	clientset    kubernetes.Interface
-	config       Config
-	aggregator   *aggregator.Aggregator
-	nodeSelector labels.Selector
-	nodeFactory  informers.SharedInformerFactory
-	nsFactory    informers.SharedInformerFactory
-	extFactories []informers.SharedInformerFactory
-	nodeLister   corev1listers.NodeLister
-	deployLister appsv1listers.DeploymentLister
-	podLister    corev1listers.PodLister
-	cacheSyncs   []cache.InformerSynced
-	queue        workqueue.TypedRateLimitingInterface[string]
-	rolloutMu    sync.Mutex
-	pushMu       sync.Mutex
-	pushState    map[string]pushRecord
-	deployFn     func(context.Context, *corev1.Node) (caddy.Pod, error)
-	pushFn       func(ctx context.Context, podIP, caddyfile string) error
+	config         Config
+	aggregator     *aggregator.Aggregator
+	informers      []cache.SharedIndexInformer
+	nodes          cache.SharedIndexInformer
+	nodeLister     corev1listers.NodeLister
+	deployLister   appsv1listers.DeploymentNamespaceLister
+	podLister      corev1listers.PodNamespaceLister
+	cacheSyncs     []cache.DoneChecker
+	synced         atomic.Bool
+	queue          workqueue.TypedRateLimitingInterface[string]
+	rolloutMu      sync.Mutex
+	pendingApply   sync.Map
+	templateHashes sync.Map
+	pushState      sync.Map
+	pushFn         func(ctx context.Context, podIP, caddyfile string) error
 }
 
 func NewController(clientset kubernetes.Interface, config Config) (*Controller, error) {
@@ -89,16 +89,12 @@ func NewController(clientset kubernetes.Interface, config Config) (*Controller, 
 	config.Deploy.BootConfigMapName = config.BootConfigMapName
 	admin := caddy.NewAdmin(config.Deploy.CaddyAdminOriginKey, config.ForceReload)
 	c := &Controller{
-		clientset:    clientset,
-		config:       config,
-		nodeSelector: selector,
-		queue:        workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
-		pushState:    make(map[string]pushRecord),
-		pushFn:       admin.Load,
+		config: config,
+		queue:  workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
+		pushFn: admin.Load,
 	}
-	c.deployFn = c.deployNode
 	c.aggregator = aggregator.New(clientset, config.Namespace, config.BootConfigMapName, admin.BootstrapCaddyfile(), c.enqueueManagedNodes)
-	if err := c.setupInformers(); err != nil {
+	if err := c.setupInformers(clientset, selector.String()); err != nil {
 		c.queue.ShutDown()
 		return nil, err
 	}
@@ -201,41 +197,37 @@ func externalFieldSelector(config Config) string {
 	return fields.AndSelectors(excluded...).String()
 }
 
-func (c *Controller) setupInformers() error {
-	c.nodeFactory = informers.NewSharedInformerFactory(c.clientset, informerResync)
-	c.nsFactory = informers.NewSharedInformerFactoryWithOptions(
-		c.clientset, informerResync, informers.WithNamespace(c.config.Namespace),
-	)
-	nodes := c.nodeFactory.Core().V1().Nodes()
-	deployments := c.nsFactory.Apps().V1().Deployments()
-	pods := c.nsFactory.Core().V1().Pods()
-	c.nodeLister = nodes.Lister()
-	c.deployLister = deployments.Lister()
-	c.podLister = pods.Lister()
+func (c *Controller) setupInformers(client kubernetes.Interface, selector string) error {
+	ns := c.config.Namespace
+	c.nodes = coreinformers.NewFilteredNodeInformer(client, informerResync, nil, func(opts *metav1.ListOptions) {
+		opts.LabelSelector = selector
+	})
+	deployments := appsinformers.NewDeploymentInformer(client, ns, informerResync, nil)
+	pods := coreinformers.NewPodInformer(client, ns, informerResync, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	c.nodeLister = corev1listers.NewNodeLister(c.nodes.GetIndexer())
+	c.deployLister = appsv1listers.NewDeploymentLister(deployments.GetIndexer()).Deployments(ns)
+	c.podLister = corev1listers.NewPodLister(pods.GetIndexer()).Pods(ns)
 	managed := c.managedObjectHandler()
+	configs := c.configMapHandler()
 	err := errors.Join(
-		c.register(nodes.Informer(), c.nodeHandler()),
-		c.register(c.nsFactory.Core().V1().ConfigMaps().Informer(), c.configMapHandler()),
-		c.register(deployments.Informer(), managed),
-		c.register(pods.Informer(), managed),
-		c.register(c.nsFactory.Core().V1().Services().Informer(), managed),
+		c.register(c.nodes, managed),
+		c.register(coreinformers.NewConfigMapInformer(client, ns, informerResync, nil), configs),
+		c.register(deployments, managed),
+		c.register(pods, managed),
+		c.register(coreinformers.NewServiceInformer(client, ns, informerResync, nil), managed),
 	)
 	if err != nil || !c.config.ExternalEnable {
 		return err
 	}
-	labelSelector, fieldSelector := c.config.ExternalLabel, externalFieldSelector(c.config)
-	scope := informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
-		opts.LabelSelector = labelSelector
-		opts.FieldSelector = fieldSelector
-	})
-	handler := c.externalConfigMapHandler()
+	fieldSelector := externalFieldSelector(c.config)
 	for _, namespace := range externalNamespaces(c.config) {
-		factory := informers.NewSharedInformerFactoryWithOptions(c.clientset, informerResync, informers.WithNamespace(namespace), scope)
-		informer := factory.Core().V1().ConfigMaps().Informer()
-		if err := errors.Join(informer.SetTransform(keepCaddyfile), c.register(informer, handler)); err != nil {
+		informer := coreinformers.NewFilteredConfigMapInformer(client, namespace, informerResync, nil, func(opts *metav1.ListOptions) {
+			opts.LabelSelector = c.config.ExternalLabel
+			opts.FieldSelector = fieldSelector
+		})
+		if err := errors.Join(informer.SetTransform(keepCaddyfile), c.register(informer, configs)); err != nil {
 			return err
 		}
-		c.extFactories = append(c.extFactories, factory)
 	}
 	return nil
 }
@@ -257,40 +249,17 @@ func (c *Controller) register(informer cache.SharedIndexInformer, handler cache.
 	if err != nil {
 		return err
 	}
-	c.cacheSyncs = append(c.cacheSyncs, registration.HasSynced)
+	c.informers = append(c.informers, informer)
+	c.cacheSyncs = append(c.cacheSyncs, registration.HasSyncedChecker())
 	return nil
 }
 
-func (c *Controller) isManagedNode(node *corev1.Node) bool {
-	return c.nodeSelector.Matches(labels.Set(node.Labels))
-}
-
-func (c *Controller) enqueueNodeIfManaged(node *corev1.Node) {
-	if c.isManagedNode(node) {
-		c.queue.Add(node.Name)
+func (c *Controller) enqueueApply(name string) {
+	if name == "" {
+		return
 	}
-}
-
-func (c *Controller) nodeHandler() cache.ResourceEventHandler {
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			if node, ok := obj.(*corev1.Node); ok {
-				c.enqueueNodeIfManaged(node)
-			}
-		},
-		UpdateFunc: func(oldObj, newObj any) {
-			oldNode, isOldNode := oldObj.(*corev1.Node)
-			newNode, isNewNode := newObj.(*corev1.Node)
-			if isNewNode && (c.isManagedNode(newNode) || isOldNode && c.isManagedNode(oldNode)) {
-				c.queue.Add(newNode.Name)
-			}
-		},
-		DeleteFunc: func(obj any) {
-			if node, ok := tombstone[*corev1.Node](obj); ok {
-				c.enqueueNodeIfManaged(node)
-			}
-		},
-	}
+	c.pendingApply.Store(name, struct{}{})
+	c.queue.Add(name)
 }
 
 func (c *Controller) configMapHandler() cache.ResourceEventHandler {
@@ -299,78 +268,68 @@ func (c *Controller) configMapHandler() cache.ResourceEventHandler {
 		if !ok {
 			return
 		}
-		if cm.Name == c.config.BootConfigMapName {
+		switch {
+		case cm.Namespace != c.config.Namespace:
+			c.aggregator.SetExternal(cm.Namespace+"/"+cm.Name, cm.Data[caddy.CaddyfileKey])
+		case cm.Name == c.config.BootConfigMapName:
 			if !c.aggregator.IsMirrorCurrent(cm) {
 				c.queue.Add(mirrorKey)
 			}
-			return
+		case cm.Name == c.config.BaseConfigMapName:
+			data, exists := cm.Data[caddy.CaddyfileKey]
+			if !exists {
+				log.Warn().Str("configmap", cm.Name).Msg("Base ConfigMap has no Caddyfile; ignoring update")
+				return
+			}
+			c.aggregator.UpdateBase(data)
 		}
-		if cm.Name != c.config.BaseConfigMapName {
-			return
-		}
-		data, exists := cm.Data[caddy.CaddyfileKey]
-		if !exists {
-			log.Warn().Str("configmap", cm.Name).Msg("Base ConfigMap has no Caddyfile; ignoring update")
-			return
-		}
-		c.aggregator.UpdateBase(data)
 	}
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc:    handle,
 		UpdateFunc: func(_, newObj any) { handle(newObj) },
 		DeleteFunc: func(obj any) {
-			cm, ok := tombstone[*corev1.ConfigMap](obj)
-			if !ok {
+			name, err := cache.DeletionHandlingObjectToName(obj)
+			if err != nil {
 				return
 			}
-			if cm.Name == c.config.BaseConfigMapName {
-				log.Warn().Str("configmap", cm.Name).Msg("Base ConfigMap deleted; keeping last known configuration")
-			}
-			if cm.Name == c.config.BootConfigMapName {
+			switch {
+			case name.Namespace != c.config.Namespace:
+				c.aggregator.RemoveExternal(name.String())
+			case name.Name == c.config.BaseConfigMapName:
+				log.Warn().Str("configmap", name.Name).Msg("Base ConfigMap deleted; keeping last known configuration")
+			case name.Name == c.config.BootConfigMapName:
 				c.queue.Add(mirrorKey)
-			}
-		},
-	}
-}
-
-func (c *Controller) externalConfigMapHandler() cache.ResourceEventHandler {
-	upsert := func(obj any) {
-		cm, ok := obj.(*corev1.ConfigMap)
-		if !ok {
-			return
-		}
-		source := cm.Namespace + "/" + cm.Name
-		fragment, exists := cm.Data[caddy.CaddyfileKey]
-		if !exists {
-			c.aggregator.RemoveExternal(source)
-			return
-		}
-		c.aggregator.SetExternal(source, fragment)
-	}
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc:    upsert,
-		UpdateFunc: func(_, newObj any) { upsert(newObj) },
-		DeleteFunc: func(obj any) {
-			if cm, ok := tombstone[*corev1.ConfigMap](obj); ok {
-				c.aggregator.RemoveExternal(cm.Namespace + "/" + cm.Name)
 			}
 		},
 	}
 }
 
 func (c *Controller) managedObjectHandler() cache.ResourceEventHandler {
-	enqueue := func(obj any) {
-		object, ok := tombstone[metav1.Object](obj)
-		if !ok {
-			return
+	owner := func(obj any) string {
+		if deleted, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			if deleted.Obj == nil && !strings.Contains(deleted.Key, "/") {
+				return deleted.Key
+			}
+			obj = deleted.Obj
 		}
-		if nodeName := caddy.ManagedNodeName(object); nodeName != "" {
-			c.queue.Add(nodeName)
+		switch object := obj.(type) {
+		case *corev1.Node:
+			return object.Name
+		case metav1.Object:
+			return caddy.ManagedNodeName(object)
 		}
+		return ""
 	}
+	enqueue := func(obj any) { c.enqueueApply(owner(obj)) }
 	return cache.ResourceEventHandlerFuncs{
-		AddFunc:    enqueue,
-		UpdateFunc: func(_, newObj any) { enqueue(newObj) },
+		AddFunc: enqueue,
+		UpdateFunc: func(old, obj any) {
+			previous, current := owner(old), owner(obj)
+			if previous != current {
+				c.enqueueApply(previous)
+			}
+			c.enqueueApply(current)
+		},
 		DeleteFunc: enqueue,
 	}
 }
@@ -382,13 +341,14 @@ func (c *Controller) Run(ctx context.Context) error {
 		return err
 	}
 	stopCh := ctx.Done()
-	for _, factory := range slices.Concat([]informers.SharedInformerFactory{c.nodeFactory, c.nsFactory}, c.extFactories) {
-		factory.Start(stopCh)
+	for _, informer := range c.informers {
+		go informer.RunWithContext(ctx)
 	}
 	logger.Info().Msg("Waiting for informer caches to sync")
-	if !cache.WaitForCacheSync(stopCh, c.cacheSyncs...) {
+	if !cache.WaitFor(ctx, "", c.cacheSyncs...) {
 		return fmt.Errorf("shutting down before informer caches synced: %w", ctx.Err())
 	}
+	c.synced.Store(true)
 	logger.Info().Msg("Caches synced; starting reconcile workers")
 	var wg sync.WaitGroup
 	for range workerCount {
@@ -423,25 +383,10 @@ func (c *Controller) runConfigResync(stopCh <-chan struct{}) {
 }
 
 func (c *Controller) enqueueManagedNodes() {
-	nodes, err := c.nodeLister.List(c.nodeSelector)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to list managed nodes")
+	if !c.synced.Load() {
 		return
 	}
-	for _, node := range nodes {
-		c.queue.Add(node.Name)
+	for _, name := range c.nodes.GetStore().ListKeys() {
+		c.queue.Add(name)
 	}
-}
-
-func tombstone[T any](obj any) (T, bool) {
-	if typed, ok := obj.(T); ok {
-		return typed, true
-	}
-	if deleted, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		if typed, typedOK := deleted.Obj.(T); typedOK {
-			return typed, true
-		}
-	}
-	var zero T
-	return zero, false
 }

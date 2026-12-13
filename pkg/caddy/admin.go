@@ -55,11 +55,7 @@ func (a *Admin) BootstrapCaddyfile() string {
 
 func (a *Admin) Load(ctx context.Context, podIP, caddyfile string) error {
 	adminURL := "http://" + net.JoinHostPort(podIP, strconv.Itoa(adminPort))
-	adaptRequest, err := a.newRequest(ctx, adminURL+"/adapt", "text/caddyfile", []byte(caddyfile))
-	if err != nil {
-		return err
-	}
-	body, err := a.do(adaptRequest)
+	body, err := a.post(ctx, adminURL+"/adapt", "text/caddyfile", strings.NewReader(caddyfile))
 	if err != nil {
 		return err
 	}
@@ -72,14 +68,7 @@ func (a *Admin) Load(ctx context.Context, podIP, caddyfile string) error {
 	if err := a.checkAdminReachable(adaptation.Result); err != nil {
 		return err
 	}
-	loadRequest, err := a.newRequest(ctx, adminURL+"/load", "application/json", adaptation.Result)
-	if err != nil {
-		return err
-	}
-	if a.forceReload {
-		loadRequest.Header.Set("Cache-Control", "must-revalidate")
-	}
-	_, err = a.do(loadRequest)
+	_, err = a.post(ctx, adminURL+"/load", "application/json", bytes.NewReader(adaptation.Result))
 	return err
 }
 
@@ -107,8 +96,8 @@ func (a *Admin) checkAdminReachable(config json.RawMessage) error {
 	return nil
 }
 
-func (a *Admin) newRequest(ctx context.Context, targetURL, contentType string, body []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+func (a *Admin) post(ctx context.Context, targetURL, contentType string, payload io.Reader) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -116,10 +105,9 @@ func (a *Admin) newRequest(ctx context.Context, targetURL, contentType string, b
 	if a.originKey != "" {
 		req.Header.Set("Origin", adminOrigin(a.originKey))
 	}
-	return req, nil
-}
-
-func (a *Admin) do(req *http.Request) ([]byte, error) {
+	if a.forceReload && req.URL.Path == "/load" {
+		req.Header.Set("Cache-Control", "must-revalidate")
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("caddy %s request failed: %w", req.URL.Path, err)

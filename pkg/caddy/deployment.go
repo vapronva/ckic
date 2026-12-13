@@ -26,22 +26,15 @@ import (
 const (
 	CaddyfileKey = "Caddyfile"
 
-	caddyBinary                    = "caddy"
-	caddyContainerName             = caddyBinary
-	fieldManager                   = "ckic"
-	volumeNameCaddyConfig          = "caddy-config"
-	volumeNameData                 = "opt-data"
-	volumeNameConfig               = "opt-config"
-	ciliumNodeLoadBalancerClass    = "io.cilium/node"
-	adminProbePath                 = "/config/admin/listen"
-	readinessProbePath             = "/config/apps/http/http_port"
-	probeTimeoutSeconds            = 3
-	startupProbePeriodSeconds      = 3
-	startupProbeFailureThreshold   = 30
-	livenessProbePeriodSeconds     = 20
-	livenessProbeFailureThreshold  = 3
-	readinessProbePeriodSeconds    = 10
-	readinessProbeFailureThreshold = 3
+	caddyBinary                 = "caddy"
+	fieldManager                = "ckic"
+	volumeNameCaddyConfig       = "caddy-config"
+	volumeNameData              = "opt-data"
+	volumeNameConfig            = "opt-config"
+	ciliumNodeLoadBalancerClass = "io.cilium/node"
+	adminProbePath              = "/config/admin/listen"
+	readinessProbePath          = "/config/apps/http/http_port"
+	probeTimeoutSeconds         = 3
 )
 
 type trafficPort struct {
@@ -235,7 +228,7 @@ func caddyContainer(opts DeployOptions) *corev1ac.ContainerApplyConfiguration {
 		ports = append(ports, port)
 	}
 	return corev1ac.Container().
-		WithName(caddyContainerName).
+		WithName(caddyBinary).
 		WithImage(opts.CaddyImage).
 		WithImagePullPolicy(opts.ImagePullPolicy).
 		WithPorts(ports...).
@@ -246,9 +239,9 @@ func caddyContainer(opts DeployOptions) *corev1ac.ContainerApplyConfiguration {
 			corev1ac.VolumeMount().WithName(volumeNameConfig).WithMountPath("/config"),
 		).
 		WithEnv(caddyEnvVars(opts)...).
-		WithStartupProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, startupProbePeriodSeconds, startupProbeFailureThreshold)).
-		WithLivenessProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, livenessProbePeriodSeconds, livenessProbeFailureThreshold)).
-		WithReadinessProbe(adminProbe(opts.CaddyAdminOriginKey, readinessProbePath, readinessProbePeriodSeconds, readinessProbeFailureThreshold)).
+		WithStartupProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, 3, 30)).
+		WithLivenessProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, 20, 3)).
+		WithReadinessProbe(adminProbe(opts.CaddyAdminOriginKey, readinessProbePath, 10, 3)).
 		WithSecurityContext(corev1ac.SecurityContext().
 			WithAllowPrivilegeEscalation(false).
 			WithRunAsNonRoot(false).
@@ -325,7 +318,7 @@ func loadBalancerServiceApplyConfig(namespace, nodeName string, externalIPs []st
 }
 
 func ListDeployments(ctx context.Context, opts DeployOptions) (map[string]*appsv1.Deployment, error) {
-	selector := labels.SelectorFromSet(map[string]string{labelApp: labelAppValue, labelCaddyManaged: labelManagedValue})
+	selector := labels.Set{labelApp: labelAppValue, labelCaddyManaged: labelManagedValue}
 	list, err := opts.Clientset.AppsV1().Deployments(opts.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list Caddy deployments: %w", err)
@@ -417,7 +410,7 @@ func deploymentCondition(deployment *appsv1.Deployment, conditionType appsv1.Dep
 
 func startedCaddyContainerID(pod *corev1.Pod) string {
 	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == caddyContainerName && status.Started != nil && *status.Started {
+		if status.Name == caddyBinary && status.Started != nil && *status.Started {
 			return status.ContainerID
 		}
 	}

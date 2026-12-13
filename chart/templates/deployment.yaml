@@ -7,12 +7,15 @@
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
 {{- fail "replicaCount above 1 needs leaderElection.enabled; without it every replica reconciles and rollouts stop being one node at a time" }}
 {{- end }}
+{{- if and (not .Values.leaderElection.enabled) (eq .Values.updateStrategy.type "RollingUpdate") (not (has (toString .Values.updateStrategy.rollingUpdate.maxSurge) (list "0" "0%"))) }}
+{{- fail "RollingUpdate with a surge needs leaderElection.enabled so only one manager reconciles during the update" }}
+{{- end }}
 ---
 kind: Deployment
 apiVersion: apps/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . }}
+  name: {{ include "ckic-manager.fullname" . | toYaml }}
   labels:
     {{- include "ckic-manager.labels" . | nindent 4 }}
 
@@ -41,7 +44,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "ckic-manager.serviceAccountName" . }}
+      serviceAccountName: {{ include "ckic-manager.serviceAccountName" . | toYaml }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}

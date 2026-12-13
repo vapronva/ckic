@@ -45,13 +45,10 @@ func (c *Controller) reconcile(ctx context.Context, key string) error {
 	if key == mirrorKey {
 		return c.aggregator.PublishMirror(ctx)
 	}
-	if nodeName, isRollout := strings.CutPrefix(key, rolloutKeyPrefix); isRollout {
-		return c.reconcileRollout(ctx, nodeName)
+	nodeName, isRollout := strings.CutPrefix(key, rolloutKeyPrefix)
+	if !isRollout {
+		return c.reconcileNode(ctx, key)
 	}
-	return c.reconcileNode(ctx, key)
-}
-
-func (c *Controller) reconcileRollout(ctx context.Context, nodeName string) error {
 	node, err := c.nodeLister.Get(nodeName)
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -59,31 +56,54 @@ func (c *Controller) reconcileRollout(ctx context.Context, nodeName string) erro
 	if err != nil {
 		return err
 	}
-	if !c.isManagedNode(node) {
-		return nil
-	}
 	return c.applyCaddy(ctx, node)
 }
 
 func (c *Controller) reconcileNode(ctx context.Context, nodeName string) error {
+	_, pending := c.pendingApply.LoadAndDelete(nodeName)
 	node, err := c.nodeLister.Get(nodeName)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+	if apierrors.IsNotFound(err) {
+		c.pushState.Delete(nodeName)
+		c.templateHashes.Delete(nodeName)
+		return caddy.Teardown(ctx, c.config.Deploy, nodeName)
 	}
-	if err != nil || !c.isManagedNode(node) {
-		return c.teardownNode(ctx, nodeName)
+	if err == nil && pending {
+		err = c.applyCaddy(ctx, node)
 	}
-	pod, err := c.deployFn(ctx, node)
 	if err != nil {
+		c.pendingApply.Store(nodeName, struct{}{})
 		return err
 	}
 	snapshot, isLoadable := c.aggregator.CurrentMerged()
 	if !isLoadable {
 		return nil
 	}
-	isLoaded, err := c.ensureLoaded(ctx, nodeName, pod, snapshot)
-	if err != nil || !isLoaded {
+	pod, err := caddy.FindStartedPod(ctx, c.config.Deploy, nodeName)
+	if err != nil {
 		return err
+	}
+	return c.loadConfig(ctx, nodeName, pod, snapshot)
+}
+
+func (c *Controller) loadConfig(ctx context.Context, nodeName string, pod caddy.Pod, snapshot aggregator.Snapshot) error {
+	if pod.ContainerID == "" {
+		log.Debug().Str("node", nodeName).Msg("No started Caddy container to push to yet")
+		return nil
+	}
+	record := pushRecord{digest: snapshot.Digest, containerID: pod.ContainerID}
+	if pushed, _ := c.pushState.Load(nodeName); pushed != record {
+		err := c.pushFn(ctx, pod.IP, snapshot.Caddyfile)
+		if errors.Is(err, caddy.ErrConfigRejected) {
+			log.Error().Err(err).Str("node", nodeName).Str("pod", pod.Name).
+				Msg("Caddy rejected the configuration; retrying on the next change or resync")
+			return nil
+		}
+		if err != nil {
+			c.pushState.Delete(nodeName)
+			return err
+		}
+		log.Info().Str("node", nodeName).Str("pod", pod.Name).Msg("Updated Caddy configuration")
+		c.pushState.Store(nodeName, record)
 	}
 	if c.aggregator.Accept(snapshot) {
 		c.queue.Add(mirrorKey)
@@ -91,58 +111,7 @@ func (c *Controller) reconcileNode(ctx context.Context, nodeName string) error {
 	return nil
 }
 
-func (c *Controller) ensureLoaded(ctx context.Context, nodeName string, pod caddy.Pod, snapshot aggregator.Snapshot) (bool, error) {
-	if pod.ContainerID == "" {
-		log.Debug().Str("node", nodeName).Msg("No started Caddy container to push to yet")
-		return false, nil
-	}
-	if c.pushUpToDate(nodeName, snapshot.Digest, pod.ContainerID) {
-		return true, nil
-	}
-	err := c.pushFn(ctx, pod.IP, snapshot.Caddyfile)
-	if errors.Is(err, caddy.ErrConfigRejected) {
-		log.Error().Err(err).Str("node", nodeName).Str("pod", pod.Name).
-			Msg("Caddy rejected the configuration; retrying on the next change or resync")
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	log.Info().Str("node", nodeName).Str("pod", pod.Name).Msg("Updated Caddy configuration")
-	c.recordPush(nodeName, snapshot.Digest, pod.ContainerID)
-	return true, nil
-}
-
-func (c *Controller) teardownNode(ctx context.Context, nodeName string) error {
-	if err := caddy.Teardown(ctx, c.config.Deploy, nodeName); err != nil {
-		return err
-	}
-	c.clearPushState(nodeName)
-	return nil
-}
-
-func (c *Controller) pushUpToDate(nodeName, digest, containerID string) bool {
-	c.pushMu.Lock()
-	defer c.pushMu.Unlock()
-	record, ok := c.pushState[nodeName]
-	return ok && record.digest == digest && record.containerID == containerID
-}
-
-func (c *Controller) recordPush(nodeName, digest, containerID string) {
-	c.pushMu.Lock()
-	defer c.pushMu.Unlock()
-	c.pushState[nodeName] = pushRecord{digest: digest, containerID: containerID}
-}
-
-func (c *Controller) clearPushState(nodeName string) {
-	c.pushMu.Lock()
-	defer c.pushMu.Unlock()
-	delete(c.pushState, nodeName)
-}
-
 func (c *Controller) forceConfigResync() {
-	c.pushMu.Lock()
-	clear(c.pushState)
-	c.pushMu.Unlock()
+	c.pushState.Clear()
 	c.enqueueManagedNodes()
 }

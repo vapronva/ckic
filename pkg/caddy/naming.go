@@ -70,7 +70,7 @@ func BootConfigLabels() map[string]string {
 }
 
 func managedListOptions(nodeName string) metav1.ListOptions {
-	return metav1.ListOptions{LabelSelector: labels.SelectorFromSet(ManagedLabels(nodeName)).String()}
+	return metav1.ListOptions{LabelSelector: labels.Set(ManagedLabels(nodeName)).String()}
 }
 
 func ValidateName(kind, name string, check func(string) []string) error {

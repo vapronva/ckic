@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -126,6 +127,9 @@ func parseFlags() options {
 	pflag.DurationVar(&le.renewDeadline, "leader-election-renew-deadline", 10*time.Second, "Duration the acting leader retries refreshing leadership before giving up")
 	pflag.DurationVar(&le.retryPeriod, "leader-election-retry-period", 2*time.Second, "Time between attempts by clients to acquire or renew leadership")
 	pflag.Parse()
+	if pflag.NArg() != 0 {
+		log.Fatal().Msg("Unexpected positional argument. Use --flag=false to disable a boolean flag")
+	}
 	return opts
 }
 
@@ -231,6 +235,10 @@ func runWithLeaderElection(
 	if errs := content.IsDNS1123Subdomain(le.leaseName); len(errs) > 0 {
 		return fmt.Errorf("invalid leader election lease name %q: %s", le.leaseName, strings.Join(errs, "; "))
 	}
+	le.leaseDuration = le.leaseDuration.Truncate(time.Second)
+	if le.leaseDuration > math.MaxInt32*time.Second {
+		return errors.New("leader election lease duration exceeds the Kubernetes limit")
+	}
 	identity := leaderElectionIdentity()
 	electionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -242,10 +250,9 @@ func runWithLeaderElection(
 			Client:     clientset.CoordinationV1(),
 			LockConfig: resourcelock.ResourceLockConfig{Identity: identity},
 		},
-		ReleaseOnCancel: false,
-		LeaseDuration:   le.leaseDuration,
-		RenewDeadline:   le.renewDeadline,
-		RetryPeriod:     le.retryPeriod,
+		LeaseDuration: le.leaseDuration,
+		RenewDeadline: le.renewDeadline,
+		RetryPeriod:   le.retryPeriod,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(leadCtx context.Context) {
 				leading.Store(true)
@@ -339,8 +346,11 @@ func serveHealthProbes(ctx context.Context, bindAddress string) error {
 		IdleTimeout:       probeTimeout,
 	}
 	log.Info().Str("bindAddress", listener.Addr().String()).Msg("Serving health probes")
+	context.AfterFunc(ctx, func() { _ = server.Close() })
 	go func() {
-		log.Error().Err(server.Serve(listener)).Msg("Probe server stopped")
+		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			log.Error().Err(err).Msg("Probe server stopped")
+		}
 	}()
 	return nil
 }

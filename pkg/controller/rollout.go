@@ -25,26 +25,16 @@ type nodeRollout struct {
 	deployment   *appsv1.Deployment
 }
 
-func (c *Controller) deployNode(ctx context.Context, node *corev1.Node) (caddy.Pod, error) {
-	if err := c.applyCaddy(ctx, node); err != nil {
-		return caddy.Pod{}, err
-	}
-	return caddy.FindStartedPod(ctx, c.config.Deploy, node.Name)
-}
-
 func (c *Controller) applyCaddy(ctx context.Context, node *corev1.Node) error {
 	isHeld, err := c.syncRollout(ctx, node)
 	if err != nil {
 		return err
 	}
 	opts, externalIPs := c.config.Deploy, c.config.ExternalEndpoints[node.Name]
-	switch {
-	case isHeld && opts.EnableCiliumLB:
-		return caddy.ApplyLoadBalancerService(ctx, opts, node.Name, externalIPs)
-	case isHeld:
+	if isHeld && !opts.EnableCiliumLB {
 		return nil
 	}
-	if err := caddy.EnsureLoadBalancerService(ctx, opts, node.Name, externalIPs); err != nil {
+	if err := caddy.EnsureLoadBalancerService(ctx, opts, node.Name, externalIPs); err != nil || isHeld {
 		return err
 	}
 	return caddy.DeleteStaleDeployments(ctx, opts, node.Name)
@@ -96,15 +86,16 @@ func logRolloutHold(nodeName, reason, problem string) {
 func rolloutHold(fleet []nodeRollout, selfName, image string) (string, *nodeRollout) {
 	var self, unavailable *nodeRollout
 	firstPending := ""
-	for _, node := range fleet {
+	for i := range fleet {
+		node := &fleet[i]
 		if node.needsPrePull && !node.hasPrePulled(image) {
-			return "waiting for the image pre-pull on node " + node.name, &node
+			return "waiting for the image pre-pull on node " + node.name, node
 		}
 		switch {
 		case node.name == selfName:
-			self = &node
+			self = node
 		case !node.isAvailable:
-			unavailable = &node
+			unavailable = node
 		}
 		if node.isPending && (firstPending == "" || node.name < firstPending) {
 			firstPending = node.name
@@ -124,30 +115,24 @@ func rolloutHold(fleet []nodeRollout, selfName, image string) (string, *nodeRoll
 }
 
 func (c *Controller) blockerProblem(blocker *nodeRollout, image string) string {
-	switch {
-	case blocker == nil:
-		return ""
-	case blocker.needsPrePull && !blocker.hasPrePulled(image):
-		return blocker.prePullProblem(image)
-	case !blocker.isAvailable:
-		return c.caddyProblem(*blocker)
-	}
-	return ""
-}
-
-func (r nodeRollout) prePullProblem(image string) string {
-	if r.prePull == nil || caddy.PrePullPodImage(r.prePull) != image {
+	if blocker == nil {
 		return ""
 	}
-	return caddy.PodProblem(r.prePull)
+	if blocker.needsPrePull && !blocker.hasPrePulled(image) {
+		if blocker.prePull == nil || caddy.PrePullTarget(blocker.prePull) != image {
+			return ""
+		}
+		return caddy.PodProblem(blocker.prePull)
+	}
+	return c.caddyProblem(*blocker)
 }
 
 func (r nodeRollout) hasPrePulled(image string) bool {
-	return r.prePull != nil && caddy.PrePullPodImage(r.prePull) == image && caddy.IsImagePrePulled(r.prePull)
+	return r.prePull != nil && caddy.PrePullTarget(r.prePull) == image && caddy.IsImagePrePulled(r.prePull)
 }
 
 func (c *Controller) caddyProblem(rollout nodeRollout) string {
-	pods, err := c.podLister.Pods(c.config.Namespace).List(labels.SelectorFromSet(caddy.ManagedLabels(rollout.name)))
+	pods, err := c.podLister.List(labels.ValidatedSetSelector(caddy.ManagedLabels(rollout.name)))
 	if err != nil {
 		return ""
 	}
@@ -163,7 +148,7 @@ func (c *Controller) caddyProblem(rollout nodeRollout) string {
 }
 
 func (c *Controller) listRollouts(ctx context.Context) ([]nodeRollout, error) {
-	nodes, err := c.nodeLister.List(c.nodeSelector)
+	nodes, err := c.nodeLister.List(labels.Everything())
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +166,7 @@ func (c *Controller) listRollouts(ctx context.Context) ([]nodeRollout, error) {
 }
 
 func (c *Controller) cachedDeployment(nodeName string) *appsv1.Deployment {
-	deployment, err := c.deployLister.Deployments(c.config.Namespace).Get(caddy.DeploymentName(nodeName))
+	deployment, err := c.deployLister.Get(caddy.DeploymentName(nodeName))
 	if err != nil {
 		return nil
 	}
@@ -191,16 +176,25 @@ func (c *Controller) cachedDeployment(nodeName string) *appsv1.Deployment {
 func (c *Controller) nodeRollout(node *corev1.Node, deployment *appsv1.Deployment) nodeRollout {
 	opts := c.config.Deploy
 	rollout := nodeRollout{name: node.Name, isInService: isInService(node), isAvailable: true, deployment: deployment}
-	if prePull, err := c.podLister.Pods(c.config.Namespace).Get(caddy.PrePullPodName(node.Name)); err == nil && caddy.IsPrePullPod(prePull, node.Name) {
+	if prePull, err := c.podLister.Get(caddy.PrePullPodName(node.Name)); err == nil && caddy.IsPrePullPod(prePull, node.Name) {
 		rollout.prePull = prePull
 	}
 	if deployment == nil {
 		return rollout
 	}
-	rollout.isPending = caddy.AppliedTemplateHash(deployment) != caddy.TemplateHash(opts, node.Name)
+	rollout.isPending = caddy.AppliedTemplateHash(deployment) != c.templateHash(node.Name)
 	rollout.isAvailable = isRolledOut(deployment)
 	rollout.needsPrePull = rollout.isPending && rollout.isInService && opts.PrePullImage && caddyImageOf(deployment) != opts.CaddyImage
 	return rollout
+}
+
+func (c *Controller) templateHash(nodeName string) string {
+	if hash, ok := c.templateHashes.Load(nodeName); ok {
+		return hash.(string)
+	}
+	hash := caddy.TemplateHash(c.config.Deploy, nodeName)
+	c.templateHashes.Store(nodeName, hash)
+	return hash
 }
 
 func isInService(node *corev1.Node) bool {
@@ -218,7 +212,7 @@ func isInService(node *corev1.Node) bool {
 func (c *Controller) syncPrePullPod(ctx context.Context, rollout nodeRollout, now time.Time) error {
 	opts := c.config.Deploy
 	pod := rollout.prePull
-	isKept := pod != nil && rollout.needsPrePull && caddy.PrePullPodImage(pod) == opts.CaddyImage && !isRetryablePrePull(pod, now)
+	isKept := pod != nil && rollout.needsPrePull && caddy.PrePullTarget(pod) == opts.CaddyImage && !isRetryablePrePull(pod, now)
 	switch {
 	case pod != nil && !isKept:
 		return caddy.DeletePrePullPod(ctx, opts, pod)
@@ -244,8 +238,10 @@ func isRolledOut(deployment *appsv1.Deployment) bool {
 }
 
 func caddyImageOf(deployment *appsv1.Deployment) string {
-	if len(deployment.Spec.Template.Spec.Containers) == 0 {
-		return ""
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "caddy" {
+			return container.Image
+		}
 	}
-	return deployment.Spec.Template.Spec.Containers[0].Image
+	return ""
 }

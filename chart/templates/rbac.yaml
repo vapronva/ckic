@@ -4,7 +4,7 @@ kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . }}
+  name: {{ include "ckic-manager.fullname" . | toYaml }}
   labels:
     {{- include "ckic-manager.labels" . | nindent 4 }}
 
@@ -19,30 +19,11 @@ rules:
   {{- end }}
 
 ---
-kind: ClusterRoleBinding
-apiVersion: rbac.authorization.k8s.io/v1
-
-metadata:
-  name: {{ include "ckic-manager.fullname" . }}
-  labels:
-    {{- include "ckic-manager.labels" . | nindent 4 }}
-
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ include "ckic-manager.fullname" . }}
-
-subjects:
-  - kind: ServiceAccount
-    name: {{ include "ckic-manager.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
-
----
 kind: Role
 apiVersion: rbac.authorization.k8s.io/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . }}
+  name: {{ include "ckic-manager.fullname" . | toYaml }}
   labels:
     {{- include "ckic-manager.labels" . | nindent 4 }}
 
@@ -65,22 +46,25 @@ rules:
     verbs: ["get", "create", "update"]
   {{- end }}
 
+{{- range $kind := list "ClusterRole" "Role" }}
+
 ---
-kind: RoleBinding
+kind: {{ $kind }}Binding
 apiVersion: rbac.authorization.k8s.io/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . }}
+  name: {{ include "ckic-manager.fullname" $ | toYaml }}
   labels:
-    {{- include "ckic-manager.labels" . | nindent 4 }}
+    {{- include "ckic-manager.labels" $ | nindent 4 }}
 
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ include "ckic-manager.fullname" . }}
+  kind: {{ $kind }}
+  name: {{ include "ckic-manager.fullname" $ | toYaml }}
 
 subjects:
   - kind: ServiceAccount
-    name: {{ include "ckic-manager.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "ckic-manager.serviceAccountName" $ | toYaml }}
+    namespace: {{ $.Release.Namespace | toYaml }}
+{{- end }}
 {{- end }}
