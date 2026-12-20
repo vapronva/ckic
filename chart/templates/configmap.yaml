@@ -26,7 +26,19 @@ data:
       }
       log {
         output stdout
+        {{- if and $.Values.config.useHostNetwork $.Values.config.caddyAdminOriginKey }}
+        format filter {
+          wrap json
+          fields {
+            http delete
+            origins delete
+            headers>Origin delete
+            headers>Referer delete
+          }
+        }
+        {{- else }}
         format json
+        {{- end }}
       }
       grace_period {{ .gracePeriod }}
       {{- with .issuer }}
@@ -66,6 +78,19 @@ data:
     }
 
     :8170 {
+      {{- if and $.Values.config.useHostNetwork $.Values.config.caddyAdminOriginKey }}
+      route /metrics {
+        @scraper {
+          method GET
+          remote_ip private_ranges 100.64.0.0/10
+          expression `{http.request.header.Origin} == "http://{{ $.Values.config.caddyAdminOriginKey }}.caddy-admin-api.ckic.cmld.ru"`
+        }
+        metrics @scraper {
+          disable_openmetrics
+        }
+        respond 403
+      }
+      {{- end }}
       handle / {
         header {
           X-Petrushka "PETRUSHKA V2.2.3-f1"

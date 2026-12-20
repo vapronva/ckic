@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/rs/zerolog/log"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"git.horse/vapronva/ckic/pkg/aggregator"
 	"git.horse/vapronva/ckic/pkg/caddy"
@@ -43,69 +45,106 @@ func (c *Controller) reconcile(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
 	defer cancel()
 	if key == mirrorKey {
-		return c.aggregator.PublishMirror(ctx)
+		allow := false
+		if c.aggregator.PendingCompression() {
+			var err error
+			allow, err = c.allSupportCompression()
+			if err != nil {
+				return err
+			}
+		}
+		return c.aggregator.PublishMirror(ctx, allow)
 	}
-	nodeName, isRollout := strings.CutPrefix(key, rolloutKeyPrefix)
-	if !isRollout {
-		return c.reconcileNode(ctx, key)
+	if key == rolloutKey {
+		return c.admitRollout(ctx)
 	}
-	node, err := c.nodeLister.Get(nodeName)
-	if apierrors.IsNotFound(err) {
-		return nil
+	return c.reconcileNode(ctx, key)
+}
+
+func (c *Controller) allSupportCompression() (bool, error) {
+	managed := sets.New(c.nodes.GetStore().ListKeys()...)
+	for name := range managed {
+		deployment, err := c.deployLister.Get(caddy.DeploymentName(name))
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if deployment != nil && deployment.DeletionTimestamp == nil && caddy.ManagedNodeName(deployment) == name && !caddy.SupportsOverlap(&deployment.Spec.Template.Spec) {
+			return false, nil
+		}
 	}
+	pods, err := c.podLister.List(labels.Everything())
 	if err != nil {
-		return err
+		return false, err
 	}
-	return c.applyCaddy(ctx, node)
+	for _, pod := range pods {
+		name := caddy.ManagedNodeName(pod)
+		if managed.Has(name) && caddy.IsActivePod(pod) && !caddy.IsPrePullPod(pod, name) && !caddy.SupportsOverlap(&pod.Spec) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (c *Controller) reconcileNode(ctx context.Context, nodeName string) error {
 	_, pending := c.pendingApply.LoadAndDelete(nodeName)
 	node, err := c.nodeLister.Get(nodeName)
 	if apierrors.IsNotFound(err) {
-		c.pushState.Delete(nodeName)
-		c.templateHashes.Delete(nodeName)
+		c.pushState.Range(func(key, _ any) bool {
+			if key.(pushTarget).node == nodeName {
+				c.pushState.Delete(key)
+			}
+			return true
+		})
+		c.templateHashes.Delete(templateKey{nodeName, true})
+		c.templateHashes.Delete(templateKey{nodeName, false})
 		return caddy.Teardown(ctx, c.config.Deploy, nodeName)
-	}
-	if err == nil && pending {
-		err = c.applyCaddy(ctx, node)
 	}
 	if err != nil {
 		c.pendingApply.Store(nodeName, struct{}{})
 		return err
 	}
+	if pending {
+		err = c.applyCaddy(ctx, node)
+		if err != nil {
+			c.pendingApply.Store(nodeName, struct{}{})
+		}
+	}
 	snapshot, isLoadable := c.aggregator.CurrentMerged()
 	if !isLoadable {
-		return nil
-	}
-	pod, err := caddy.FindStartedPod(ctx, c.config.Deploy, nodeName)
-	if err != nil {
 		return err
 	}
-	return c.loadConfig(ctx, nodeName, pod, snapshot)
+	pods, listErr := caddy.FindStartedPods(ctx, c.config.Deploy, nodeName)
+	if listErr != nil {
+		return errors.Join(err, listErr)
+	}
+	for _, pod := range pods {
+		err = errors.Join(err, c.loadConfig(ctx, nodeName, pod, snapshot))
+	}
+	return err
 }
 
 func (c *Controller) loadConfig(ctx context.Context, nodeName string, pod caddy.Pod, snapshot aggregator.Snapshot) error {
-	if pod.ContainerID == "" {
-		log.Debug().Str("node", nodeName).Msg("No started Caddy container to push to yet")
+	if !pod.Overlap && len(snapshot.Caddyfile) > corev1.MaxSecretSize {
+		log.Warn().Str("pod", pod.Name).Msg("Large configurations require a Caddy image with compressed boot support")
 		return nil
 	}
+	target := pushTarget{nodeName, pod.AdminPort}
 	record := pushRecord{digest: snapshot.Digest, containerID: pod.ContainerID}
-	if pushed, _ := c.pushState.Load(nodeName); pushed != record {
-		err := c.pushFn(ctx, pod.IP, snapshot.Caddyfile)
+	if pushed, _ := c.pushState.Load(target); pushed != record {
+		err := c.pushFn(ctx, pod, snapshot.Caddyfile)
 		if errors.Is(err, caddy.ErrConfigRejected) {
 			log.Error().Err(err).Str("node", nodeName).Str("pod", pod.Name).
 				Msg("Caddy rejected the configuration; retrying on the next change or resync")
 			return nil
 		}
 		if err != nil {
-			c.pushState.Delete(nodeName)
+			c.pushState.Delete(target)
 			return err
 		}
 		log.Info().Str("node", nodeName).Str("pod", pod.Name).Msg("Updated Caddy configuration")
-		c.pushState.Store(nodeName, record)
+		c.pushState.Store(target, record)
 	}
-	if c.aggregator.Accept(snapshot) {
+	if c.aggregator.RecordLoad(snapshot) {
 		c.queue.Add(mirrorKey)
 	}
 	return nil

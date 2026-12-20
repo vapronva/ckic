@@ -8,6 +8,7 @@ import (
 	"github.com/rs/zerolog/log"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 
 	"git.horse/vapronva/ckic/pkg/caddy"
@@ -21,6 +22,9 @@ type nodeRollout struct {
 	isPending    bool
 	isAvailable  bool
 	needsPrePull bool
+	overlap      bool
+	unbootable   bool
+	hostNetwork  bool
 	prePull      *corev1.Pod
 	deployment   *appsv1.Deployment
 }
@@ -41,94 +45,119 @@ func (c *Controller) applyCaddy(ctx context.Context, node *corev1.Node) error {
 }
 
 func (c *Controller) syncRollout(ctx context.Context, node *corev1.Node) (bool, error) {
-	self := c.nodeRollout(node, c.cachedDeployment(node.Name))
+	deployment, err := c.deployLister.Get(caddy.DeploymentName(node.Name))
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	self := c.nodeRollout(node, deployment)
 	if err := c.syncPrePullPod(ctx, self, time.Now()); err != nil {
 		return false, err
 	}
-	switch {
-	case !self.isPending:
-		return false, caddy.ApplyDeployment(ctx, c.config.Deploy, node.Name)
-	case !self.isInService:
-		log.Debug().Str("node", node.Name).Msg("Holding Caddy rollout until the node is schedulable and ready")
+	if self.needsPrePull && !self.hasPrePulled(c.config.Deploy.CaddyImage) {
+		c.warnBlocked(&self)
 		return true, nil
 	}
-	return c.admitRollout(ctx, node.Name)
+	if !self.isPending {
+		return false, self.apply(ctx, c.config.Deploy)
+	}
+	if self.isInService {
+		c.queue.Add(rolloutKey)
+	}
+	return true, nil
 }
 
-func (c *Controller) admitRollout(ctx context.Context, nodeName string) (bool, error) {
-	c.rolloutMu.Lock()
-	defer c.rolloutMu.Unlock()
+func (r nodeRollout) apply(ctx context.Context, opts caddy.DeployOptions) error {
+	opts.HostNetworkOverlap = r.overlap
+	return caddy.ApplyDeployment(ctx, opts, r.name, r.deployment)
+}
+
+func (c *Controller) admitRollout(ctx context.Context) error {
 	fleet, err := c.listRollouts(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 	image := c.config.Deploy.CaddyImage
-	reason, blocker := rolloutHold(fleet, nodeName, image)
-	if reason != "" {
-		logRolloutHold(nodeName, reason, c.blockerProblem(blocker, image))
-		c.queue.AddAfter(rolloutKeyPrefix+nodeName, rolloutPollInterval)
-		return true, nil
+	selected, blocker := nextRollout(fleet, image)
+	if blocker != nil {
+		c.warnBlocked(blocker)
+		c.queue.AddAfter(rolloutKey, rolloutPollInterval)
 	}
-	log.Info().Str("node", nodeName).Msg("Rolling out Caddy")
-	return false, caddy.ApplyDeployment(ctx, c.config.Deploy, nodeName)
+	if selected == nil {
+		return nil
+	}
+	log.Info().Str("node", selected.name).Msg("Rolling out Caddy")
+	c.queue.AddAfter(rolloutKey, rolloutPollInterval)
+	return selected.apply(ctx, c.config.Deploy)
 }
 
-func logRolloutHold(nodeName, reason, problem string) {
+func nextRollout(fleet []nodeRollout, image string) (*nodeRollout, *nodeRollout) {
+	var pending, repair, unavailable *nodeRollout
+	for i := range fleet {
+		node := &fleet[i]
+		if node.deployment == nil {
+			continue
+		}
+		if node.needsPrePull && !node.hasPrePulled(image) || node.unbootable {
+			return nil, node
+		}
+		if !node.isAvailable {
+			unavailable = node
+			if node.isPending && (repair == nil || node.name < repair.name) {
+				repair = node
+			}
+			continue
+		}
+		if !node.isPending {
+			continue
+		}
+		terminating := node.deployment.Status.TerminatingReplicas
+		if node.overlap && terminating != nil && *terminating > 0 {
+			continue
+		}
+		if pending == nil || node.name < pending.name {
+			pending = node
+		}
+	}
+	if repair != nil {
+		return repair, nil
+	}
+	if pending != nil && unavailable != nil {
+		return nil, unavailable
+	}
+	return pending, nil
+}
+
+func (c *Controller) warnBlocked(node *nodeRollout) {
+	problem := c.blockerProblem(node, c.config.Deploy.CaddyImage)
 	if problem == "" {
-		log.Debug().Str("node", nodeName).Str("reason", reason).Msg("Holding Caddy rollout")
 		return
 	}
 	sampled := log.Logger.Sample(stuckRolloutSampler)
-	sampled.Warn().Str("node", nodeName).Str("reason", reason).Str("status", problem).
-		Msg("Caddy rollout is stuck; fix or cordon the blocking node")
-}
-
-func rolloutHold(fleet []nodeRollout, selfName, image string) (string, *nodeRollout) {
-	var self, unavailable *nodeRollout
-	firstPending := ""
-	for i := range fleet {
-		node := &fleet[i]
-		if node.needsPrePull && !node.hasPrePulled(image) {
-			return "waiting for the image pre-pull on node " + node.name, node
-		}
-		switch {
-		case node.name == selfName:
-			self = node
-		case !node.isAvailable:
-			unavailable = node
-		}
-		if node.isPending && (firstPending == "" || node.name < firstPending) {
-			firstPending = node.name
-		}
-	}
-	switch {
-	case self == nil:
-		return "node is cordoned or not ready", nil
-	case !self.isPending || !self.isAvailable:
-		return "", nil
-	case unavailable != nil:
-		return "waiting for node " + unavailable.name + " to become available", unavailable
-	case firstPending != self.name:
-		return "waiting for node " + firstPending + " to roll out first", nil
-	}
-	return "", nil
+	sampled.Warn().Str("node", node.name).Str("status", problem).Msg("Caddy rollout is stuck; fix or cordon the blocking node")
 }
 
 func (c *Controller) blockerProblem(blocker *nodeRollout, image string) string {
-	if blocker == nil {
-		return ""
-	}
 	if blocker.needsPrePull && !blocker.hasPrePulled(image) {
-		if blocker.prePull == nil || caddy.PrePullTarget(blocker.prePull) != image {
+		if !blocker.matchesPrePull(image) {
 			return ""
 		}
+		if blocker.hostNetwork && blocker.prePull.Status.Phase == corev1.PodFailed {
+			return "Caddy pre-pull capability check failed"
+		}
 		return caddy.PodProblem(blocker.prePull)
+	}
+	if blocker.unbootable {
+		return "the configuration is over 1 MiB and this node's new Caddy template cannot boot it compressed"
 	}
 	return c.caddyProblem(*blocker)
 }
 
+func (r nodeRollout) matchesPrePull(image string) bool {
+	return r.prePull != nil && caddy.PrePullTarget(r.prePull) == image && caddy.ChecksOverlap(r.prePull) == r.hostNetwork
+}
+
 func (r nodeRollout) hasPrePulled(image string) bool {
-	return r.prePull != nil && caddy.PrePullTarget(r.prePull) == image && caddy.IsImagePrePulled(r.prePull)
+	return r.matchesPrePull(image) && caddy.IsImagePrePulled(r.prePull) && (!r.overlap || caddy.PrePullSupportsOverlap(r.prePull))
 }
 
 func (c *Controller) caddyProblem(rollout nodeRollout) string {
@@ -165,35 +194,44 @@ func (c *Controller) listRollouts(ctx context.Context) ([]nodeRollout, error) {
 	return fleet, nil
 }
 
-func (c *Controller) cachedDeployment(nodeName string) *appsv1.Deployment {
-	deployment, err := c.deployLister.Get(caddy.DeploymentName(nodeName))
-	if err != nil {
-		return nil
-	}
-	return deployment
-}
-
 func (c *Controller) nodeRollout(node *corev1.Node, deployment *appsv1.Deployment) nodeRollout {
 	opts := c.config.Deploy
-	rollout := nodeRollout{name: node.Name, isInService: isInService(node), isAvailable: true, deployment: deployment}
+	rollout := nodeRollout{name: node.Name, isInService: isInService(node), isAvailable: true, deployment: deployment, hostNetwork: opts.UseHostNetwork}
 	if prePull, err := c.podLister.Get(caddy.PrePullPodName(node.Name)); err == nil && caddy.IsPrePullPod(prePull, node.Name) {
 		rollout.prePull = prePull
 	}
+	probe := rollout.matchesPrePull(opts.CaddyImage) && caddy.PrePullSupportsOverlap(rollout.prePull)
 	if deployment == nil {
+		rollout.needsPrePull = opts.UseHostNetwork && opts.PrePullImage
+		rollout.overlap = rollout.needsPrePull && probe
 		return rollout
 	}
-	rollout.isPending = caddy.AppliedTemplateHash(deployment) != c.templateHash(node.Name)
+	installed := caddy.SupportsOverlap(&deployment.Spec.Template.Spec)
+	imageChanged := caddyImageOf(deployment) != opts.CaddyImage && caddy.AppliedTemplateHash(deployment) != c.templateHash(node.Name, installed)
+	if opts.UseHostNetwork {
+		rollout.overlap = installed && !imageChanged || imageChanged && opts.PrePullImage && probe
+	}
+	rollout.unbootable = installed && !rollout.overlap && c.aggregator.NeedsCompressedBoot()
+	rollout.isPending = caddy.AppliedTemplateHash(deployment) != c.templateHash(node.Name, rollout.overlap)
 	rollout.isAvailable = isRolledOut(deployment)
-	rollout.needsPrePull = rollout.isPending && rollout.isInService && opts.PrePullImage && caddyImageOf(deployment) != opts.CaddyImage
+	rollout.needsPrePull = rollout.isPending && rollout.isInService && opts.PrePullImage && (imageChanged || rollout.overlap && !installed)
 	return rollout
 }
 
-func (c *Controller) templateHash(nodeName string) string {
-	if hash, ok := c.templateHashes.Load(nodeName); ok {
+type templateKey struct {
+	name    string
+	overlap bool
+}
+
+func (c *Controller) templateHash(nodeName string, overlap bool) string {
+	key := templateKey{nodeName, overlap}
+	if hash, ok := c.templateHashes.Load(key); ok {
 		return hash.(string)
 	}
-	hash := caddy.TemplateHash(c.config.Deploy, nodeName)
-	c.templateHashes.Store(nodeName, hash)
+	opts := c.config.Deploy
+	opts.HostNetworkOverlap = overlap
+	hash := caddy.TemplateHash(opts, nodeName)
+	c.templateHashes.Store(key, hash)
 	return hash
 }
 
@@ -212,12 +250,15 @@ func isInService(node *corev1.Node) bool {
 func (c *Controller) syncPrePullPod(ctx context.Context, rollout nodeRollout, now time.Time) error {
 	opts := c.config.Deploy
 	pod := rollout.prePull
-	isKept := pod != nil && rollout.needsPrePull && caddy.PrePullTarget(pod) == opts.CaddyImage && !isRetryablePrePull(pod, now)
+	isKept := rollout.needsPrePull && rollout.matchesPrePull(opts.CaddyImage) && !isRetryablePrePull(pod, now)
 	switch {
 	case pod != nil && !isKept:
 		return caddy.DeletePrePullPod(ctx, opts, pod)
 	case pod == nil && rollout.needsPrePull:
 		return caddy.CreatePrePullPod(ctx, opts, rollout.name)
+	case isKept && pod.Status.Phase == corev1.PodFailed:
+		c.pendingApply.Store(rollout.name, struct{}{})
+		c.queue.AddAfter(rollout.name, prePullRetryInterval-now.Sub(pod.CreationTimestamp.Time))
 	}
 	return nil
 }
@@ -233,7 +274,8 @@ func isRolledOut(deployment *appsv1.Deployment) bool {
 		replicas = *deployment.Spec.Replicas
 	}
 	status := deployment.Status
-	return status.ObservedGeneration >= deployment.Generation &&
+	return (status.TerminatingReplicas == nil || *status.TerminatingReplicas == 0 || caddy.SupportsOverlap(&deployment.Spec.Template.Spec)) &&
+		status.ObservedGeneration >= deployment.Generation &&
 		status.Replicas == replicas && status.UpdatedReplicas == replicas && status.AvailableReplicas == replicas
 }
 

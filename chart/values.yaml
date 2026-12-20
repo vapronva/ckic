@@ -49,7 +49,7 @@ resources:
     cpu: 50m
     memory: 32Mi
   limits:
-    memory: 96Mi
+    memory: 192Mi
 
 terminationGracePeriodSeconds: 60
 

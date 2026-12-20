@@ -1,8 +1,11 @@
 package caddy
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,18 +64,18 @@ func TestApplyCaddyModeTransitions(t *testing.T) {
 			opts.UseHostNetwork = mode.hostNetwork
 			for range 2 {
 				if err := errors.Join(
-					ApplyDeployment(t.Context(), opts, testNode),
+					ApplyDeployment(t.Context(), opts, testNode, nil),
 					EnsureLoadBalancerService(t.Context(), opts, testNode, []string{"203.0.113.5"}),
 					DeleteStaleDeployments(t.Context(), opts, testNode),
 				); err != nil {
 					t.Fatal(err)
 				}
-				pod, err := FindStartedPod(t.Context(), opts, testNode)
+				pods, err := FindStartedPods(t.Context(), opts, testNode)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if pod != (Pod{Name: "caddy-node1-abc", IP: "192.0.2.1", ContainerID: "container-1"}) {
-					t.Fatalf("pod was not resolved: %+v", pod)
+				if len(pods) != 1 || pods[0] != (Pod{Name: "caddy-node1-abc", IP: "192.0.2.1", ContainerID: "container-1", AdminPort: adminPort}) {
+					t.Fatalf("pod was not resolved: %+v", pods)
 				}
 			}
 			deployment, err := client.AppsV1().Deployments(testNS).Get(t.Context(), "caddy-node1", metav1.GetOptions{})
@@ -119,6 +122,104 @@ func TestApplyCaddyModeTransitions(t *testing.T) {
 	}
 }
 
+func TestHostNetworkOverlap(t *testing.T) {
+	t.Parallel()
+	client := fake.NewClientset()
+	opts := DeployOptions{Clientset: client, Namespace: testNS, CaddyImage: testImage, BootConfigMapName: "caddy-config", UseHostNetwork: true, CaddyAdminOriginKey: "key"}
+	var current *appsv1.Deployment
+	apply := func(image string, port int32, strategy appsv1.DeploymentStrategyType) {
+		t.Helper()
+		opts.CaddyImage = image
+		if err := ApplyDeployment(t.Context(), opts, testNode, current); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := client.AppsV1().Deployments(testNS).Get(t.Context(), DeploymentName(testNode), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = updated
+		spec := current.Spec
+		container := spec.Template.Spec.Containers[0]
+		if container.Image != image || spec.Strategy.Type != strategy || AppliedTemplateHash(current) != TemplateHash(opts, testNode) {
+			t.Fatalf("image = %s strategy = %s hash = %s", container.Image, spec.Strategy.Type, AppliedTemplateHash(current))
+		}
+		if !opts.HostNetworkOverlap {
+			return
+		}
+		origin := container.StartupProbe.HTTPGet.HTTPHeaders[0].Value
+		if !slices.Contains(container.Env, corev1.EnvVar{Name: adminOriginEnv, Value: fmt.Sprintf("%x", sha256.Sum256([]byte(origin)))}) {
+			t.Fatal("Caddy must pin the same admin origin used by kubelet and manager")
+		}
+		if len(container.Ports) != 1 || container.Ports[0].HostPort != port || !SupportsOverlap(&spec.Template.Spec) {
+			t.Fatalf("admin reservation = %+v", container.Ports)
+		}
+		for _, probe := range []*corev1.Probe{container.StartupProbe, container.ReadinessProbe, container.LivenessProbe} {
+			get := probe.HTTPGet
+			if get.Port.IntVal != port || len(get.HTTPHeaders) != 1 || get.HTTPHeaders[0].Value != adminOrigin(opts.CaddyAdminOriginKey) {
+				t.Fatal("probe must reach the right protected admin endpoint")
+			}
+		}
+		if strategy == appsv1.RollingUpdateDeploymentStrategyType {
+			rolling := spec.Strategy.RollingUpdate
+			if rolling == nil || rolling.MaxSurge.IntVal != 1 || rolling.MaxUnavailable.IntVal != 0 || spec.MinReadySeconds == 0 {
+				t.Fatalf("unsafe overlap: %+v", rolling)
+			}
+		}
+	}
+	apply("legacy", adminPort, appsv1.RecreateDeploymentStrategyType)
+	opts.HostNetworkOverlap = true
+	apply("first", alternateAdminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	apply("first", alternateAdminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	pods := client.CoreV1().Pods(testNS)
+	createPod := func(name string) *corev1.Pod {
+		t.Helper()
+		pod := runningCaddyPod()
+		pod.Name = name
+		pod.Spec = current.Spec.Template.Spec
+		created, err := pods.Create(t.Context(), pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	first := createPod("first")
+	apply("second", adminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	apply("second", adminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	second := createPod("second")
+	assertHeld := func() {
+		t.Helper()
+		opts.CaddyImage = "third"
+		if err := ApplyDeployment(t.Context(), opts, testNode, current); err != nil {
+			t.Fatal(err)
+		}
+		actual, err := client.AppsV1().Deployments(testNS).Get(t.Context(), current.Name, metav1.GetOptions{})
+		if err != nil || actual.Spec.Template.Spec.Containers[0].Image != "second" {
+			t.Fatalf("third generation started early: %v", err)
+		}
+	}
+	assertHeld()
+	first.DeletionTimestamp = new(metav1.Now())
+	if _, err := pods.Update(t.Context(), first, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assertHeld()
+	if err := pods.Delete(t.Context(), first.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	apply("third", alternateAdminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	failed := createPod("third")
+	failed.Status.Conditions[0].Status = corev1.ConditionFalse
+	if _, err := pods.UpdateStatus(t.Context(), failed, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	apply("fixed", alternateAdminPort, appsv1.RollingUpdateDeploymentStrategyType)
+	if podAdminPort(&second.Spec) != adminPort {
+		t.Fatal("serving pod changed ports")
+	}
+	opts.HostNetworkOverlap = false
+	apply("legacy", adminPort, appsv1.RecreateDeploymentStrategyType)
+}
+
 func TestNodeDerivedNames(t *testing.T) {
 	t.Parallel()
 	const dotted = "worker.example.com"
@@ -135,10 +236,10 @@ func TestNodeDerivedNames(t *testing.T) {
 		}
 	}
 	opts := DeployOptions{Clientset: fake.NewClientset(), Namespace: testNS}
-	if err := ApplyDeployment(t.Context(), opts, longest); err != nil {
+	if err := ApplyDeployment(t.Context(), opts, longest, nil); err != nil {
 		t.Fatalf("longest label-value node name must be accepted: %v", err)
 	}
-	if err := ApplyDeployment(t.Context(), opts, longest+"n"); err == nil {
+	if err := ApplyDeployment(t.Context(), opts, longest+"n", nil); err == nil {
 		t.Fatal("node names exceeding the instance label limit must be rejected")
 	}
 }
@@ -159,14 +260,14 @@ func TestNewestStartedPodSkipsUnstartedSurge(t *testing.T) {
 	failed := started("failed", now.Add(time.Minute))
 	failed.Status.Phase = corev1.PodFailed
 	pods := []corev1.Pod{started("serving", now), surge, crashing, terminating, failed, started("older", now.Add(-time.Hour))}
-	if pod := newestStartedPod(pods); pod == nil || pod.Name != "serving" {
+	if pod := newestStartedPod(pods, adminPort); pod == nil || pod.Name != "serving" {
 		t.Fatalf("newestStartedPod = %v, want the serving pod", pod)
 	}
 	tie := []corev1.Pod{started("aaa", now), started("bbb", now)}
-	if pod := newestStartedPod(tie); pod == nil || pod.Name != "bbb" {
+	if pod := newestStartedPod(tie, adminPort); pod == nil || pod.Name != "bbb" {
 		t.Fatalf("tie-break = %v, want bbb", pod)
 	}
-	if pod := newestStartedPod([]corev1.Pod{surge}); pod != nil {
+	if pod := newestStartedPod([]corev1.Pod{surge}, adminPort); pod != nil {
 		t.Fatalf("unstarted pod selected: %v", pod.Name)
 	}
 }

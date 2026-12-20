@@ -4,7 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,7 +58,7 @@ func TestReconcileNodePushesOnlyWhenNeeded(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pushes []string
-	c.pushFn = func(_ context.Context, _, merged string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, merged string) error {
 		pushes = append(pushes, merged)
 		if merged == "timeout\n" {
 			return context.DeadlineExceeded
@@ -97,7 +102,7 @@ func TestReconcileNodePushesOnlyWhenNeeded(t *testing.T) {
 	c.aggregator.UpdateBase("rejected\n")
 	reconcile("rejected config", 5)
 	reconcile("rejected config on the next trigger", 6)
-	if err := c.aggregator.PublishMirror(t.Context()); err != nil {
+	if err := c.aggregator.PublishMirror(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	oversized := strings.Repeat("x", corev1.MaxSecretSize)
@@ -117,6 +122,145 @@ func TestReconcileNodePushesOnlyWhenNeeded(t *testing.T) {
 	}
 	c.aggregator.UpdateBase("changed")
 	reconcile("restore previous config after uncertain load", 8)
+}
+
+func TestPushesEachHostGenerationUntilTermination(t *testing.T) {
+	t.Parallel()
+	first := startedPod("caddy-system")
+	second := first.DeepCopy()
+	second.Name = "caddy-new"
+	second.Status.ContainerStatuses[0].ContainerID = "container-2"
+	second.Spec.Containers = []corev1.Container{{Name: "caddy", Ports: []corev1.ContainerPort{{Name: "admin", ContainerPort: 2020}}}}
+	client := fake.NewClientset(first, second)
+	c := newTestController(t, client)
+	if err := c.nodes.GetStore().Add(&corev1.Node{Name: "node1"}); err != nil {
+		t.Fatal(err)
+	}
+	pushes := make(map[int32]int)
+	c.pushFn = func(_ context.Context, pod caddy.Pod, _ string) error {
+		pushes[pod.AdminPort]++
+		return nil
+	}
+	check := func(config string, oldCount, newCount int) {
+		t.Helper()
+		c.aggregator.UpdateBase(config)
+		if err := c.reconcileNode(t.Context(), "node1"); err != nil {
+			t.Fatal(err)
+		}
+		if pushes[2019] != oldCount || pushes[2020] != newCount {
+			t.Fatalf("pushes = %v, want %d old and %d new", pushes, oldCount, newCount)
+		}
+	}
+	check("initial", 1, 1)
+	check("initial", 1, 1)
+	check("revoked", 2, 2)
+	first.DeletionTimestamp = new(metav1.Now())
+	if _, err := client.CoreV1().Pods(first.Namespace).Update(t.Context(), first, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check("draining", 2, 3)
+}
+
+func TestCompressedMirrorWaitsForLegacyRetirement(t *testing.T) {
+	t.Parallel()
+	client := fake.NewClientset()
+	c := newTestController(t, client)
+	pods := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	c.podLister = corev1listers.NewPodLister(pods).Pods(c.config.Namespace)
+	old := startedPod(c.config.Namespace)
+	node := &corev1.Node{Name: "node1", Spec: corev1.NodeSpec{Unschedulable: true}}
+	orphan := &corev1.Pod{Name: "orphan", Namespace: old.Namespace, Labels: caddy.ManagedLabels("removed")}
+	if err := errors.Join(c.nodes.GetStore().Add(node), pods.Add(old), pods.Add(orphan)); err != nil {
+		t.Fatal(err)
+	}
+	c.pushFn = func(context.Context, caddy.Pod, string) error { return nil }
+	check := func(compressed bool) {
+		t.Helper()
+		if err := c.reconcile(t.Context(), mirrorKey); err != nil {
+			t.Fatal(err)
+		}
+		cm, err := client.CoreV1().ConfigMaps(c.config.Namespace).Get(t.Context(), "merged", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(cm.BinaryData) > 0) != compressed || !compressed && cm.Data[caddy.CaddyfileKey] != "previous\n" {
+			t.Fatal("boot config does not match the live generations")
+		}
+	}
+	for _, value := range []string{"previous", strings.Repeat("x", corev1.MaxSecretSize)} {
+		c.aggregator.UpdateBase(value)
+		snapshot, _ := c.aggregator.CurrentMerged()
+		if err := c.loadConfig(t.Context(), "node1", caddy.Pod{Overlap: true, AdminPort: 2020}, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}
+	retiring := old.DeepCopy()
+	retiring.DeletionTimestamp = new(metav1.Now())
+	if err := pods.Update(retiring); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	c.config.Deploy.UseHostNetwork = true
+	c.config.Deploy.CaddyImage = "caddy:legacy"
+	installed := &appsv1.Deployment{Name: caddy.DeploymentName("node1"), Namespace: c.config.Namespace}
+	installed.Spec.Template.Spec = corev1.PodSpec{HostNetwork: true, Containers: []corev1.Container{{Name: "caddy", Image: "caddy:streams", Env: []corev1.EnvVar{{Name: "CADDY_DRAIN_DIR", Value: "/run/caddy-drain"}}}}}
+	next, blocker := nextRollout([]nodeRollout{c.nodeRollout(node, installed)}, "caddy:legacy")
+	if next != nil || blocker == nil || c.blockerProblem(blocker, "caddy:legacy") == "" {
+		t.Fatal("a compressed boot snapshot must hold the move to an image that cannot read it")
+	}
+}
+
+func TestOverlapRetriesRejectedLoadUntilReady(t *testing.T) {
+	t.Parallel()
+	var loads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/adapt" {
+			_, _ = io.WriteString(w, `{"result":{"admin":{"listen":":2019"}}}`)
+			return
+		}
+		if loads.Add(1) != 2 {
+			http.Error(w, "storage unavailable", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	pod := startedPod("caddy-system")
+	pod.Spec.HostNetwork = true
+	pod.Spec.Containers = []corev1.Container{{Name: "caddy", Env: []corev1.EnvVar{{Name: "CADDY_DRAIN_DIR", Value: "/run/caddy-drain"}}}}
+	client := fake.NewClientset(pod)
+	c := newTestController(t, client)
+	if err := c.nodes.GetStore().Add(&corev1.Node{Name: "node1"}); err != nil {
+		t.Fatal(err)
+	}
+	admin := caddy.NewAdmin("", false)
+	c.pushFn = func(ctx context.Context, target caddy.Pod, config string) error {
+		target.IP = "127.0.0.1"
+		target.AdminPort = int32(server.Listener.Addr().(*net.TCPAddr).Port)
+		return admin.Load(ctx, target, config)
+	}
+	c.aggregator.UpdateBase("initial")
+	c.queue.Add("node1")
+	c.processNextItem(t.Context())
+	if c.queue.NumRequeues("node1") != 1 {
+		t.Fatal("successor was left unready without a retry")
+	}
+	if err := wait.PollUntilContextTimeout(t.Context(), time.Millisecond, time.Second, true, func(context.Context) (bool, error) {
+		return c.queue.Len() > 0, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.processNextItem(t.Context())
+	if loads.Load() != 2 || c.queue.NumRequeues("node1") != 0 {
+		t.Fatal("retry did not load the unchanged config")
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if _, err := client.CoreV1().Pods(pod.Namespace).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.aggregator.UpdateBase("changed")
+	if err := c.reconcileNode(t.Context(), "node1"); err != nil || loads.Load() != 3 {
+		t.Fatalf("rejection on a ready pod should wait for another change, got %d loads and %v", loads.Load(), err)
+	}
 }
 
 func TestReconcileNodeTearsDownUnmanagedNode(t *testing.T) {
@@ -150,7 +294,7 @@ func TestRunWaitsForBaseAndPushesAllConfigFragments(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushed := make(chan string, 1)
-	c.pushFn = func(_ context.Context, _, config string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, config string) error {
 		select {
 		case pushed <- config:
 		default:
@@ -246,7 +390,7 @@ func TestBootSnapshotKeepsLoadedConfigAcrossWriteFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushes := 0
-	c.pushFn = func(_ context.Context, _, merged string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, merged string) error {
 		pushes++
 		if merged != "loaded\n" {
 			return caddy.ErrConfigRejected
@@ -376,7 +520,15 @@ func TestRolloutPrePullsEverywhereThenRollsOneNodeAtATime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return held
+		if !held {
+			return false
+		}
+		fleet, err := c.listRollouts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, _ := nextRollout(fleet, c.config.Deploy.CaddyImage)
+		return next == nil || next.name != name
 	}
 	for _, node := range []string{"a", "b", "c"} {
 		setNode(node, node != "a")

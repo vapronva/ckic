@@ -12,6 +12,29 @@ import (
 	"testing"
 )
 
+func TestAlternateAdminLoad(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "192.0.2.1:2020" || r.Header.Get("Origin") != adminOrigin("key") {
+			t.Error("request did not reach the alternate protected endpoint")
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/load" || r.Header.Get("Content-Type") != "text/caddyfile" || string(body) != "config" {
+			t.Errorf("direct load = %s %s (%v)", r.URL.Path, body, err)
+		}
+	}))
+	defer server.Close()
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(server.URL, "http://"))
+	}}
+	defer transport.CloseIdleConnections()
+	admin := NewAdmin("key", false)
+	admin.client.Transport = transport
+	if err := admin.Load(t.Context(), Pod{IP: "192.0.2.1", AdminPort: alternateAdminPort, Overlap: true}, "config"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoadPushesAdaptedJSON(t *testing.T) {
 	t.Parallel()
 	const reachable = `{"admin":{"listen":":2019","enforce_origin":true,"origins":["http://key.caddy-admin-api.ckic.cmld.ru"]},"apps":{}}`
@@ -30,6 +53,7 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 		{"origin refused", `{"error":"client is not allowed to access from origin 'http://key.caddy-admin-api.ckic.cmld.ru'"}`, 403, 200, true, 0, true, true},
 		{"missing result", `{"warnings":[]}`, 200, 200, true, 0, true, false},
 		{"null result", `{"result":null}`, 200, 200, true, 0, true, true},
+		{"disabled admin", `{"result":{"admin":{"disabled":true,"listen":":2019","enforce_origin":true,"origins":["http://key.caddy-admin-api.ckic.cmld.ru"]}}}`, 200, 200, true, 0, true, true},
 		{"admin on loopback", `{"result":{"apps":{}}}`, 200, 200, true, 0, true, true},
 		{"admin origin dropped", `{"result":{"admin":{"listen":":2019"},"apps":{}}}`, 200, 200, true, 0, true, true},
 		{"admin origin not enforced", `{"result":{"admin":{"listen":":2019","origins":["http://key.caddy-admin-api.ckic.cmld.ru"]},"apps":{}}}`, 200, 200, true, 0, true, true},
@@ -76,7 +100,7 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 			defer transport.CloseIdleConnections()
 			admin := NewAdmin("key", test.forceReload)
 			admin.client.Transport = transport
-			err := admin.Load(t.Context(), "192.0.2.1", "config")
+			err := admin.Load(t.Context(), Pod{IP: "192.0.2.1", AdminPort: adminPort}, "config")
 			if (err != nil) != test.wantError || errors.Is(err, ErrConfigRejected) != test.wantRejected {
 				t.Fatalf("Load = %v, want error=%v rejected=%v", err, test.wantError, test.wantRejected)
 			}

@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/validate/content"
@@ -31,6 +34,10 @@ const (
 	volumeNameCaddyConfig       = "caddy-config"
 	volumeNameData              = "opt-data"
 	volumeNameConfig            = "opt-config"
+	volumeNameDrain             = "caddy-drain"
+	drainDirectory              = "/run/caddy-drain"
+	drainDirEnv                 = "CADDY_DRAIN_DIR"
+	adminOriginEnv              = "CKIC_ADMIN_SHA256"
 	ciliumNodeLoadBalancerClass = "io.cilium/node"
 	adminProbePath              = "/config/admin/listen"
 	readinessProbePath          = "/config/apps/http/http_port"
@@ -65,6 +72,7 @@ type DeployOptions struct {
 	PrePullImage        bool
 	EnableCiliumLB      bool
 	UseHostNetwork      bool
+	HostNetworkOverlap  bool
 	EnvSecretName       string
 	EnvSecretKeys       []string
 	DataVolumePVC       string
@@ -73,9 +81,12 @@ type DeployOptions struct {
 }
 
 type Pod struct {
-	Name        string
-	IP          string
-	ContainerID string
+	Name           string
+	IP             string
+	ContainerID    string
+	AdminPort      int32
+	Overlap        bool
+	awaitingConfig bool
 }
 
 func (o DeployOptions) Validate() error {
@@ -105,7 +116,7 @@ func (o DeployOptions) Validate() error {
 			return fmt.Errorf("invalid admin origin key: %s", strings.Join(errs, "; "))
 		}
 	}
-	envKeys := make(map[string]bool)
+	envKeys := map[string]bool{drainDirEnv: true, prePullEnv: true, adminOriginEnv: true}
 	for _, env := range podFieldEnvVars {
 		envKeys[env.name] = true
 	}
@@ -125,12 +136,32 @@ func applyOptions() metav1.ApplyOptions {
 	return metav1.ApplyOptions{FieldManager: fieldManager, Force: true}
 }
 
-func ApplyDeployment(ctx context.Context, opts DeployOptions, nodeName string) error {
+func ApplyDeployment(ctx context.Context, opts DeployOptions, nodeName string, current *appsv1.Deployment) error {
 	if err := ValidateName("instance label for node", nodeName, content.IsLabelValue); err != nil {
 		return err
 	}
+	template := podTemplateApplyConfig(opts, nodeName, adminPort)
+	hash := templateHash(template)
+	if opts.HostNetworkOverlap && current != nil && current.Spec.Template.Spec.HostNetwork {
+		port := podAdminPort(&current.Spec.Template.Spec)
+		if hash != AppliedTemplateHash(current) {
+			pods, err := opts.Clientset.CoreV1().Pods(opts.Namespace).List(ctx, managedListOptions(nodeName))
+			if err != nil {
+				return fmt.Errorf("checking Caddy generations on node %s: %w", nodeName, err)
+			}
+			port = nextAdminPort(pods.Items, port)
+			if port == 0 {
+				log.Debug().Str("node", nodeName).Msg("Holding Caddy rollout until an admin port is free")
+				return nil
+			}
+		}
+		if port != adminPort {
+			template = podTemplateApplyConfig(opts, nodeName, port)
+		}
+	}
+	deployment := deploymentApplyConfig(opts, nodeName, template, hash)
 	if _, err := opts.Clientset.AppsV1().Deployments(opts.Namespace).
-		Apply(ctx, deploymentApplyConfig(opts, nodeName), applyOptions()); err != nil {
+		Apply(ctx, deployment, applyOptions()); err != nil {
 		return fmt.Errorf("failed to apply deployment %s: %w", DeploymentName(nodeName), err)
 	}
 	return nil
@@ -157,7 +188,7 @@ func ApplyLoadBalancerService(ctx context.Context, opts DeployOptions, nodeName 
 }
 
 func TemplateHash(opts DeployOptions, nodeName string) string {
-	return templateHash(podTemplateApplyConfig(opts, nodeName))
+	return templateHash(podTemplateApplyConfig(opts, nodeName, adminPort))
 }
 
 func AppliedTemplateHash(deployment *appsv1.Deployment) string {
@@ -170,38 +201,107 @@ func templateHash(template *corev1ac.PodTemplateSpecApplyConfiguration) string {
 	return hex.EncodeToString(digest[:8])
 }
 
-func deploymentApplyConfig(opts DeployOptions, nodeName string) *appsv1ac.DeploymentApplyConfiguration {
-	template := podTemplateApplyConfig(opts, nodeName)
+func podAdminPort(spec *corev1.PodSpec) int32 {
+	for _, container := range spec.Containers {
+		if container.Name != caddyBinary {
+			continue
+		}
+		for _, port := range container.Ports {
+			if port.Name == "admin" && port.ContainerPort == alternateAdminPort {
+				return alternateAdminPort
+			}
+		}
+	}
+	return adminPort
+}
+
+func SupportsOverlap(spec *corev1.PodSpec) bool {
+	if !spec.HostNetwork {
+		return false
+	}
+	for _, container := range spec.Containers {
+		if container.Name != caddyBinary {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == drainDirEnv && env.Value == drainDirectory {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func podReady(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+	})
+}
+
+func nextAdminPort(pods []corev1.Pod, current int32) int32 {
+	var serving bool
+	for idx := range pods {
+		pod := &pods[idx]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if pod.DeletionTimestamp != nil {
+			return 0
+		}
+		if !podReady(pod) {
+			continue
+		}
+		if serving {
+			return 0
+		}
+		serving = true
+		current = podAdminPort(&pod.Spec)
+	}
+	if current == adminPort {
+		return alternateAdminPort
+	}
+	return adminPort
+}
+
+func deploymentApplyConfig(opts DeployOptions, nodeName string, template *corev1ac.PodTemplateSpecApplyConfiguration, hash string) *appsv1ac.DeploymentApplyConfiguration {
 	strategy := appsv1ac.DeploymentStrategy().
 		WithType(appsv1.RollingUpdateDeploymentStrategyType).
 		WithRollingUpdate(appsv1ac.RollingUpdateDeployment().
 			WithMaxSurge(intstr.FromInt32(1)).
 			WithMaxUnavailable(intstr.FromInt32(0)))
-	if opts.UseHostNetwork {
+	if opts.UseHostNetwork && !opts.HostNetworkOverlap {
 		strategy = appsv1ac.DeploymentStrategy().WithType(appsv1.RecreateDeploymentStrategyType)
+	}
+	spec := appsv1ac.DeploymentSpec().
+		WithReplicas(1).
+		WithStrategy(strategy).
+		WithSelector(metav1ac.LabelSelector().WithMatchLabels(selectorLabels(nodeName))).
+		WithTemplate(template)
+	if opts.HostNetworkOverlap {
+		spec.WithMinReadySeconds(5)
 	}
 	return appsv1ac.Deployment(DeploymentName(nodeName), opts.Namespace).
 		WithLabels(ManagedLabels(nodeName)).
-		WithAnnotations(map[string]string{annotationTemplateHash: templateHash(template)}).
-		WithSpec(appsv1ac.DeploymentSpec().
-			WithReplicas(1).
-			WithStrategy(strategy).
-			WithSelector(metav1ac.LabelSelector().WithMatchLabels(selectorLabels(nodeName))).
-			WithTemplate(template))
+		WithAnnotations(map[string]string{annotationTemplateHash: hash}).
+		WithSpec(spec)
 }
 
-func podTemplateApplyConfig(opts DeployOptions, nodeName string) *corev1ac.PodTemplateSpecApplyConfiguration {
+func podTemplateApplyConfig(opts DeployOptions, nodeName string, port int32) *corev1ac.PodTemplateSpecApplyConfiguration {
 	podSpec := corev1ac.PodSpec().
 		WithAffinity(nodeNameAffinity(nodeName)).
 		WithAutomountServiceAccountToken(false).
 		WithSecurityContext(corev1ac.PodSecurityContext().
 			WithRunAsNonRoot(false).
 			WithSeccompProfile(corev1ac.SeccompProfile().WithType(corev1.SeccompProfileTypeRuntimeDefault))).
-		WithContainers(caddyContainer(opts)).
+		WithContainers(caddyContainer(opts, port)).
 		WithVolumes(caddyVolumes(opts)...).
 		WithDNSPolicy(corev1.DNSClusterFirst)
 	if opts.UseHostNetwork {
 		podSpec = podSpec.WithHostNetwork(true).WithDNSPolicy(corev1.DNSClusterFirstWithHostNet)
+	}
+	if opts.HostNetworkOverlap {
+		podSpec.WithTerminationGracePeriodSeconds(3600).
+			WithVolumes(storageVolume(volumeNameDrain, "", "/opt/cmld/caddy/drain"))
 	}
 	return corev1ac.PodTemplateSpec().WithLabels(ManagedLabels(nodeName)).WithSpec(podSpec)
 }
@@ -216,43 +316,57 @@ func nodeNameAffinity(nodeName string) *corev1ac.AffinityApplyConfiguration {
 			WithNodeSelectorTerms(corev1ac.NodeSelectorTerm().WithMatchFields(requirement))))
 }
 
-func caddyContainer(opts DeployOptions) *corev1ac.ContainerApplyConfiguration {
-	ports := []*corev1ac.ContainerPortApplyConfiguration{
-		corev1ac.ContainerPort().WithName("admin").WithContainerPort(adminPort).WithProtocol(corev1.ProtocolTCP),
+func caddyContainer(opts DeployOptions, port int32) *corev1ac.ContainerApplyConfiguration {
+	admin := corev1ac.ContainerPort().WithName("admin").WithContainerPort(port).WithProtocol(corev1.ProtocolTCP)
+	livePath, startupAttempts := adminProbePath, int32(30)
+	mount := corev1ac.VolumeMount().WithName(volumeNameCaddyConfig).WithReadOnly(true)
+	if opts.HostNetworkOverlap {
+		livePath, startupAttempts = "/ckic/live", 100
+		admin.WithHostPort(port)
+		mount.WithMountPath("/etc/caddy")
+	} else {
+		mount.WithMountPath("/etc/caddy/Caddyfile").WithSubPath(CaddyfileKey)
 	}
-	for _, traffic := range trafficPorts {
-		port := corev1ac.ContainerPort().WithName(traffic.name).WithContainerPort(traffic.port).WithProtocol(traffic.protocol)
-		if opts.UseHostNetwork {
-			port = port.WithHostPort(traffic.port)
-		}
-		ports = append(ports, port)
-	}
-	return corev1ac.Container().
+	container := corev1ac.Container().
 		WithName(caddyBinary).
 		WithImage(opts.CaddyImage).
 		WithImagePullPolicy(opts.ImagePullPolicy).
-		WithPorts(ports...).
+		WithPorts(admin).
 		WithVolumeMounts(
-			corev1ac.VolumeMount().WithName(volumeNameCaddyConfig).
-				WithMountPath("/etc/caddy/Caddyfile").WithSubPath(CaddyfileKey).WithReadOnly(true),
+			mount,
 			corev1ac.VolumeMount().WithName(volumeNameData).WithMountPath("/data"),
 			corev1ac.VolumeMount().WithName(volumeNameConfig).WithMountPath("/config"),
 		).
 		WithEnv(caddyEnvVars(opts)...).
-		WithStartupProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, 3, 30)).
-		WithLivenessProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, 20, 3)).
-		WithReadinessProbe(adminProbe(opts.CaddyAdminOriginKey, readinessProbePath, 10, 3)).
+		WithStartupProbe(adminProbe(opts.CaddyAdminOriginKey, adminProbePath, port, 3, startupAttempts)).
+		WithLivenessProbe(adminProbe(opts.CaddyAdminOriginKey, livePath, port, 20, 3)).
+		WithReadinessProbe(adminProbe(opts.CaddyAdminOriginKey, readinessProbePath, port, 10, 3)).
 		WithSecurityContext(corev1ac.SecurityContext().
 			WithAllowPrivilegeEscalation(false).
 			WithRunAsNonRoot(false).
 			WithCapabilities(corev1ac.Capabilities().WithAdd("NET_ADMIN", "NET_BIND_SERVICE").WithDrop("ALL")).
 			WithSeccompProfile(corev1ac.SeccompProfile().WithType(corev1.SeccompProfileTypeRuntimeDefault)))
+	if opts.HostNetworkOverlap {
+		origin := sha256.Sum256([]byte(adminOrigin(opts.CaddyAdminOriginKey)))
+		return container.
+			WithCommand(caddyBinary, "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile", adminPortFlag, strconv.Itoa(int(port))).
+			WithEnv(corev1ac.EnvVar().WithName(drainDirEnv).WithValue(drainDirectory), corev1ac.EnvVar().WithName(adminOriginEnv).WithValue(hex.EncodeToString(origin[:]))).
+			WithVolumeMounts(corev1ac.VolumeMount().WithName(volumeNameDrain).WithMountPath(drainDirectory))
+	}
+	for _, traffic := range trafficPorts {
+		listener := corev1ac.ContainerPort().WithName(traffic.name).WithContainerPort(traffic.port).WithProtocol(traffic.protocol)
+		if opts.UseHostNetwork {
+			listener.WithHostPort(traffic.port)
+		}
+		container.WithPorts(listener)
+	}
+	return container
 }
 
-func adminProbe(originKey, path string, periodSeconds, failureThreshold int32) *corev1ac.ProbeApplyConfiguration {
+func adminProbe(originKey, path string, port, periodSeconds, failureThreshold int32) *corev1ac.ProbeApplyConfiguration {
 	get := corev1ac.HTTPGetAction().
 		WithPath(path).
-		WithPort(intstr.FromInt32(adminPort)).
+		WithPort(intstr.FromInt32(port)).
 		WithScheme(corev1.URISchemeHTTP)
 	if originKey != "" {
 		get = get.WithHTTPHeaders(corev1ac.HTTPHeader().WithName("Origin").WithValue(adminOrigin(originKey)))
@@ -278,10 +392,12 @@ func caddyEnvVars(opts DeployOptions) []*corev1ac.EnvVarApplyConfiguration {
 }
 
 func caddyVolumes(opts DeployOptions) []*corev1ac.VolumeApplyConfiguration {
+	config := corev1ac.ConfigMapVolumeSource().WithName(opts.BootConfigMapName)
+	if !opts.HostNetworkOverlap {
+		config.WithItems(corev1ac.KeyToPath().WithKey(CaddyfileKey).WithPath(CaddyfileKey))
+	}
 	return []*corev1ac.VolumeApplyConfiguration{
-		corev1ac.Volume().WithName(volumeNameCaddyConfig).
-			WithConfigMap(corev1ac.ConfigMapVolumeSource().WithName(opts.BootConfigMapName).
-				WithItems(corev1ac.KeyToPath().WithKey(CaddyfileKey).WithPath(CaddyfileKey))),
+		corev1ac.Volume().WithName(volumeNameCaddyConfig).WithConfigMap(config),
 		storageVolume(volumeNameData, opts.DataVolumePVC, "/opt/cmld/caddy/data"),
 		storageVolume(volumeNameConfig, opts.ConfigVolumePVC, "/opt/cmld/caddy/config"),
 	}
@@ -330,23 +446,35 @@ func ListDeployments(ctx context.Context, opts DeployOptions) (map[string]*appsv
 	return deployments, nil
 }
 
-func FindStartedPod(ctx context.Context, opts DeployOptions, nodeName string) (Pod, error) {
+func FindStartedPods(ctx context.Context, opts DeployOptions, nodeName string) ([]Pod, error) {
 	pods, err := opts.Clientset.CoreV1().Pods(opts.Namespace).List(ctx, managedListOptions(nodeName))
 	if err != nil {
-		return Pod{}, fmt.Errorf("failed to list pods for node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to list pods for node %s: %w", nodeName, err)
 	}
-	pod := newestStartedPod(pods.Items)
-	if pod == nil {
-		return Pod{}, nil
+	var started []Pod
+	for _, port := range []int32{adminPort, alternateAdminPort} {
+		pod := newestStartedPod(pods.Items, port)
+		if pod == nil {
+			continue
+		}
+		overlap := SupportsOverlap(&pod.Spec)
+		started = append(started, Pod{
+			Name:           pod.Name,
+			IP:             pod.Status.PodIP,
+			ContainerID:    startedCaddyContainerID(pod),
+			AdminPort:      port,
+			Overlap:        overlap,
+			awaitingConfig: overlap && !podReady(pod),
+		})
 	}
-	return Pod{Name: pod.Name, IP: pod.Status.PodIP, ContainerID: startedCaddyContainerID(pod)}, nil
+	return started, nil
 }
 
-func newestStartedPod(pods []corev1.Pod) *corev1.Pod {
+func newestStartedPod(pods []corev1.Pod, port int32) *corev1.Pod {
 	var newest *corev1.Pod
 	for idx := range pods {
 		pod := &pods[idx]
-		if !IsActivePod(pod) || pod.Status.PodIP == "" || startedCaddyContainerID(pod) == "" {
+		if !IsActivePod(pod) || pod.Status.PodIP == "" || startedCaddyContainerID(pod) == "" || podAdminPort(&pod.Spec) != port {
 			continue
 		}
 		if newest == nil || pod.CreationTimestamp.After(newest.CreationTimestamp.Time) ||

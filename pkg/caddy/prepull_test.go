@@ -37,6 +37,33 @@ func TestIsImagePrePulled(t *testing.T) {
 	}
 }
 
+func TestOverlapPrePullRequiresCompletedProbe(t *testing.T) {
+	t.Parallel()
+	pod := prePullPod(DeployOptions{UseHostNetwork: true, CaddyImage: testImage}, testNode)
+	if !ChecksOverlap(pod) {
+		t.Fatal("missing capability check")
+	}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: prePullContainerName, ContainerID: "containerd://1", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	if IsImagePrePulled(pod) {
+		t.Fatal("admitted an incomplete check")
+	}
+	exit := &corev1.ContainerStateTerminated{ExitCode: 1}
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: exit}
+	if IsImagePrePulled(pod) {
+		t.Fatal("admitted a failed capability check")
+	}
+	exit.ExitCode = 0
+	if !IsImagePrePulled(pod) || PrePullSupportsOverlap(pod) {
+		t.Fatal("legacy image should remain deployable without overlap")
+	}
+	exit.Message = "ckic-v1"
+	if !PrePullSupportsOverlap(pod) {
+		t.Fatal("missed successful capability check")
+	}
+}
+
 func TestDeletePrePullPodPreservesReplacement(t *testing.T) {
 	t.Parallel()
 	replacement := &corev1.Pod{Name: PrePullPodName(testNode), Namespace: testNS, UID: "replacement"}

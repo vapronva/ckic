@@ -46,7 +46,7 @@ type Config struct {
 
 const (
 	mirrorKey            = "mirror/publish"
-	rolloutKeyPrefix     = "rollout/"
+	rolloutKey           = "rollout/next"
 	workerCount          = 4
 	reconcileTimeout     = 5 * time.Minute
 	informerResync       = 10 * time.Minute
@@ -54,6 +54,11 @@ const (
 	prePullRetryInterval = time.Minute
 	namespaceField       = "metadata.namespace"
 )
+
+type pushTarget struct {
+	node string
+	port int32
+}
 
 type pushRecord struct {
 	digest      string
@@ -71,11 +76,10 @@ type Controller struct {
 	cacheSyncs     []cache.DoneChecker
 	synced         atomic.Bool
 	queue          workqueue.TypedRateLimitingInterface[string]
-	rolloutMu      sync.Mutex
 	pendingApply   sync.Map
 	templateHashes sync.Map
 	pushState      sync.Map
-	pushFn         func(ctx context.Context, podIP, caddyfile string) error
+	pushFn         func(ctx context.Context, pod caddy.Pod, caddyfile string) error
 }
 
 func NewController(clientset kubernetes.Interface, config Config) (*Controller, error) {
@@ -93,7 +97,7 @@ func NewController(clientset kubernetes.Interface, config Config) (*Controller, 
 		queue:  workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 		pushFn: admin.Load,
 	}
-	c.aggregator = aggregator.New(clientset, config.Namespace, config.BootConfigMapName, admin.BootstrapCaddyfile(), c.enqueueManagedNodes)
+	c.aggregator = aggregator.New(clientset, config.Namespace, config.BootConfigMapName, admin, c.enqueueManagedNodes)
 	if err := c.setupInformers(clientset, selector.String()); err != nil {
 		c.queue.ShutDown()
 		return nil, err
@@ -260,6 +264,9 @@ func (c *Controller) enqueueApply(name string) {
 	}
 	c.pendingApply.Store(name, struct{}{})
 	c.queue.Add(name)
+	if c.aggregator.PendingCompression() {
+		c.queue.Add(mirrorKey)
+	}
 }
 
 func (c *Controller) configMapHandler() cache.ResourceEventHandler {

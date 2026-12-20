@@ -3,6 +3,7 @@ package caddy
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/rs/zerolog/log"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +15,7 @@ import (
 const (
 	annotationPrePullImage = "ckic.cmld.ru/prepull-image"
 	prePullContainerName   = "prepull"
+	prePullEnv             = "CKIC_PREPULL"
 	prePullRunAsID         = int64(1000)
 )
 
@@ -86,8 +88,31 @@ func deletePrePullPods(ctx context.Context, opts DeployOptions, nodeName string)
 	return nil
 }
 
+func ChecksOverlap(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == prePullContainerName {
+			return slices.Contains(c.Env, corev1.EnvVar{Name: prePullEnv, Value: "1"})
+		}
+	}
+	return false
+}
+
+func PrePullSupportsOverlap(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == prePullContainerName {
+			exit := status.State.Terminated
+			return exit != nil && exit.ExitCode == 0 && exit.Message == "ckic-v1"
+		}
+	}
+	return false
+}
+
 func prePullPod(opts DeployOptions, nodeName string) *corev1.Pod {
 	nodeRequirement := corev1.NodeSelectorRequirement{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}
+	var env []corev1.EnvVar
+	if opts.UseHostNetwork {
+		env = []corev1.EnvVar{{Name: prePullEnv, Value: "1"}}
+	}
 	return &corev1.Pod{
 		Name:        PrePullPodName(nodeName),
 		Namespace:   opts.Namespace,
@@ -112,6 +137,7 @@ func prePullPod(opts DeployOptions, nodeName string) *corev1.Pod {
 				Image:           opts.CaddyImage,
 				ImagePullPolicy: opts.ImagePullPolicy,
 				Command:         []string{caddyBinary, "version"},
+				Env:             env,
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: new(false),
 					Capabilities:             &corev1.Capabilities{Add: []corev1.Capability{"NET_BIND_SERVICE"}, Drop: []corev1.Capability{"ALL"}},
@@ -125,6 +151,9 @@ func IsImagePrePulled(pod *corev1.Pod) bool {
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != prePullContainerName {
 			continue
+		}
+		if ChecksOverlap(pod) {
+			return status.ContainerID != "" && status.State.Terminated != nil && status.State.Terminated.ExitCode == 0
 		}
 		if status.ContainerID != "" && (status.State.Running != nil || status.State.Terminated != nil) {
 			return true
