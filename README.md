@@ -13,10 +13,7 @@ The manager reverts edits to the boot ConfigMap, and a rejected configuration ha
 
 ## Host-network image updates
 
-- Overlap needs no switch. On an image change the pre-pull runs `caddy version` with `CKIC_PREPULL=1`; a `ckic-v1` termination message selects overlap, also for the first update from an older image. Any other image, or `config.prePullImage` off, gets `Recreate`. A template-only change keeps the Deployment's strategy.
-- Per node, the new pod starts admin-only on the other admin port (2019 or 2020), CKIC loads the configuration, and after five seconds of readiness Kubernetes retires the old pod, which has up to one hour to exit, but a third generation waits for a free port.
-- Both pods mount the same volumes and share `/opt/cmld/caddy/drain`; the traffic ports are Caddy's alone.
-- The base Caddyfile keeps `admin :2019`, its enforced origin and `http_port 80`.
+An image whose pre-pull (`CKIC_PREPULL=1 caddy version`) reports `ckic-v1` rolls out with overlap instead of `Recreate`: the new pod starts on the other admin port (2019 or 2020) beside the old one, CKIC loads the configuration, and the old pod drains for up to an hour. Both share `/opt/cmld/caddy/drain`, and the base Caddyfile must keep `admin :2019`, its enforced origin and `http_port 80`.
 
 ## Technical Structure
 
