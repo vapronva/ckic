@@ -13,15 +13,10 @@ The manager reverts edits to the boot ConfigMap, and a rejected configuration ha
 
 ## Host-network image updates
 
-Host networking overlaps compatible Linux Caddy images on its own. The default pre-pull runs `caddy version` with `CKIC_PREPULL=1` when the image changes. A successful `ckic-v1` termination message selects overlap, including the first update from an older image, and the Deployment keeps it for later template changes. Legacy images keep `Recreate`, and so does a template change that leaves the image of a `Recreate` Deployment alone. With `config.prePullImage` off there is no capability check, so changing images uses `Recreate`. Pin immutable image digests.
-
-A new pod reserves only the other admin port. Reserve the public traffic ports for Caddy on each node and allow two pods on the node to mount the same volumes. The pods share `/opt/cmld/caddy/drain` on the node. Keep `admin :2019`, its enforced origin and `http_port 80` in the base Caddyfile. Compatible Caddy pins its own admin port and validates the origin when CKIC posts the merged Caddyfile. Rotate the origin separately from access changes because an old generation rejects the new origin.
-
-The replacement starts admin-only alongside a predecessor, waits for a successful configuration load, then needs five seconds of readiness before Kubernetes retires the old pod. Kubernetes gives a retiring pod up to one hour to exit. The liveness probe stays independent of configuration loads. Later nodes can proceed as soon as their predecessor node has a ready replacement. A third generation on the same node waits for an admin port. Older servers cannot preserve every existing session on their first replacement.
-
-For host networking, scrape `GET /metrics` on the health listener at port 8170. It uses the same Prometheus registry and wire format as the admin API. Access requires a private or shared address and a single matching manager Origin. The listener follows the same handover as user traffic. The two rotating management ports are unsuitable as permanent scrape targets.
-
-A cold start uses the accepted boot snapshot. Compatible pods mount the full ConfigMap so a container restart can pick up a new projection. When the merged file exceeds 1 MiB, CKIC sends it only to compatible pods. During a mixed rollout the boot ConfigMap retains the previous plaintext configuration until the Deployments and active pods on every selected node can read `Caddyfile.gz`, including on cordoned or temporarily unavailable nodes. CKIC then publishes the compressed file alongside a minimal bootstrap. The combined snapshot must fit the Kubernetes ConfigMap limit. Once a configuration over 1 MiB has been loaded, CKIC holds every rollout while one of them would move a node to a template that cannot read the compressed file (an older image, pre-pull turned off, or host networking turned off), and says so in its log. Shrink the configuration below 1 MiB first. The controller and boot loader cap the expanded file at 100 MiB.
+- Overlap needs no switch. On an image change the pre-pull runs `caddy version` with `CKIC_PREPULL=1`; a `ckic-v1` termination message selects overlap, also for the first update from an older image. Any other image, or `config.prePullImage` off, gets `Recreate`. A template-only change keeps the Deployment's strategy.
+- Per node, the new pod starts admin-only on the other admin port (2019 or 2020), CKIC loads the configuration, and after five seconds of readiness Kubernetes retires the old pod, which has up to one hour to exit, but a third generation waits for a free port.
+- Both pods mount the same volumes and share `/opt/cmld/caddy/drain`; the traffic ports are Caddy's alone.
+- The base Caddyfile keeps `admin :2019`, its enforced origin and `http_port 80`.
 
 ## Technical Structure
 
