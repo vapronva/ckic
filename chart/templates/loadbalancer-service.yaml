@@ -1,3 +1,35 @@
+{{- if and (eq .Values.loadBalancer.mode "cilium") (not .Values.config.useHostNetwork) }}
+---
+kind: Service
+apiVersion: v1
+
+metadata:
+  name: caddy-nodes
+  labels:
+    {{- include "ckic-manager.labels" . | nindent 4 }}
+
+spec:
+  type: LoadBalancer
+  loadBalancerClass: io.cilium/node
+  allocateLoadBalancerNodePorts: false
+  externalTrafficPolicy: Local
+  selector:
+    app: caddy
+    ckic.cmld.ru/caddy-managed: "true"
+  {{- with .Values.config.externalEndpoints }}
+  externalIPs:
+    {{- range . }}
+    {{- range splitList "," (last (splitList "=" .)) }}
+    - {{ trim . | quote }}
+    {{- end }}
+    {{- end }}
+  {{- end }}
+  ports:
+    - { name: http-tcp, port: 80, targetPort: 80, protocol: TCP }
+    - { name: http-udp, port: 80, targetPort: 80, protocol: UDP }
+    - { name: https-tcp, port: 443, targetPort: 443, protocol: TCP }
+    - { name: https-udp, port: 443, targetPort: 443, protocol: UDP }
+{{- end }}
 {{- if and (eq .Values.loadBalancer.mode "shared") (not .Values.config.useHostNetwork) }}
 {{- if not (has .Values.loadBalancer.clientIP (list "local" "proxy-protocol")) }}
 {{- fail (printf "loadBalancer.clientIP must be \"local\" or \"proxy-protocol\", got %q" .Values.loadBalancer.clientIP) }}

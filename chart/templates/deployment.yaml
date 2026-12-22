@@ -5,7 +5,7 @@
 {{- fail "config.useHostNetwork exposes Caddy's admin API on every node address; set config.caddyAdminOriginKey" }}
 {{- end }}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
-{{- fail "replicaCount above 1 needs leaderElection.enabled; without it every replica reconciles and rollouts stop being one node at a time" }}
+{{- fail "replicaCount above 1 needs leaderElection.enabled; without it every replica pushes configurations" }}
 {{- end }}
 {{- if and (not .Values.leaderElection.enabled) (eq .Values.updateStrategy.type "RollingUpdate") (not (has (toString .Values.updateStrategy.rollingUpdate.maxSurge) (list "0" "0%"))) }}
 {{- fail "RollingUpdate with a surge needs leaderElection.enabled so only one manager reconciles during the update" }}
@@ -60,7 +60,6 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
           args:
-            - {{ printf "--node-label=%s" .Values.config.nodeLabel | quote }}
             - {{ printf "--config-map=%s" .Values.config.configMapName | quote }}
             - {{ printf "--config-resync-interval=%v" .Values.config.configResyncInterval | quote }}
             - {{ printf "--force-reload=%v" .Values.config.forceReload | quote }}
@@ -75,24 +74,6 @@ spec:
             - "--health-bind-address="
             {{- end }}
             - {{ printf "--log-level=%s" .Values.config.logLevel | quote }}
-            - {{ printf "--caddy-image=%v" .Values.config.caddyImage | quote }}
-            - {{ printf "--image-pull-policy=%v" .Values.config.imagePullPolicy | quote }}
-            - {{ printf "--prepull-image=%v" .Values.config.prePullImage | quote }}
-            - {{ printf "--loadbalancer-mode=%s" (ternary "cilium" "none" (and (not .Values.config.useHostNetwork) (eq .Values.loadBalancer.mode "cilium"))) | quote }}
-            - {{ printf "--env-secret=%v" .Values.config.secretName | quote }}
-            {{- range .Values.config.secretEnvKeys }}
-            - {{ printf "--env-keys=%v" . | quote }}
-            {{- end }}
-            {{- if .Values.config.dataVolumePVC }}
-            - {{ printf "--data-pvc=%v" .Values.config.dataVolumePVC | quote }}
-            {{- end }}
-            {{- if .Values.config.configVolumePVC }}
-            - {{ printf "--config-pvc=%v" .Values.config.configVolumePVC | quote }}
-            {{- end }}
-            {{- range .Values.config.externalEndpoints }}
-            - {{ printf "--external-endpoints=%v" . | quote }}
-            {{- end }}
-            - {{ printf "--use-host-network=%v" .Values.config.useHostNetwork | quote }}
             {{- if .Values.config.caddyAdminOriginKey }}
             - {{ printf "--caddy-admin-origin-key=%v" .Values.config.caddyAdminOriginKey | quote }}
             {{- end }}

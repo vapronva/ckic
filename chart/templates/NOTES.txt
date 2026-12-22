@@ -1,7 +1,7 @@
 CKIC manager installed.
 
 {{- if .Values.config.useHostNetwork }}
-Restrict TCP 2019 and 2020 to the manager and kubelet. Compatible images automatically overlap during updates when pre-pull is enabled.
+Restrict TCP 2019 to the manager.
 {{- else if .Values.adminNetworkPolicy }}
 Only the manager may reach Caddy's admin API on :2019; this needs a CNI that enforces NetworkPolicy.
 {{- else if .Values.config.caddyAdminOriginKey }}

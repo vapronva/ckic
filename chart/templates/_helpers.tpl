@@ -40,3 +40,7 @@ app.kubernetes.io/instance: {{ .Release.Name | toYaml }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{- define "ckic-manager.handover" -}}
+{{- if and .Values.config.useHostNetwork (contains "-streams" .Values.config.caddyImage) }}true{{ end }}
+{{- end }}

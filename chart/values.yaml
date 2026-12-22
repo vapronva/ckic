@@ -82,7 +82,10 @@ config:
   logLevel: info
   caddyImage: docker.horse/oss-images/zerossl-caddy/caddy:2.11.9-alpine
   imagePullPolicy: IfNotPresent
-  prePullImage: true
+  caddyResources:
+    requests:
+      cpu: 250m
+      memory: 128Mi
   useHostNetwork: false
   caddyAdminOriginKey: ""
   secretName: caddy-env

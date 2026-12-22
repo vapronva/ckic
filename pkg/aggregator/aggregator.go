@@ -1,8 +1,6 @@
 package aggregator
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,7 +25,6 @@ import (
 const (
 	mirrorPublishTimeout   = 30 * time.Second
 	mirrorFieldManager     = "ckic-aggregator"
-	gzipKey                = caddy.CaddyfileKey + ".gz"
 	annotationSnapshotHash = "ckic.cmld.ru/snapshot-hash"
 )
 
@@ -35,14 +32,12 @@ type Snapshot struct {
 	Caddyfile string
 	Digest    string
 	Revision  uint64
-	boot      bootSnapshot
 }
 
 type bootSnapshot struct {
-	caddyfile  string
-	compressed []byte
-	hash       string
-	revision   uint64
+	caddyfile string
+	hash      string
+	revision  uint64
 }
 
 type Aggregator struct {
@@ -51,14 +46,12 @@ type Aggregator struct {
 	hasBase    bool
 	revision   uint64
 	merged     *Snapshot
-	loaded     bootSnapshot
 	accepted   bootSnapshot
 	externals  map[string]string
 	clientset  kubernetes.Interface
 	namespace  string
 	mirrorName string
 	bootstrap  string
-	admin      string
 	enqueue    func()
 }
 
@@ -66,7 +59,7 @@ func New(
 	clientset kubernetes.Interface,
 	namespace string,
 	mirrorName string,
-	admin *caddy.Admin,
+	bootstrap string,
 	enqueue func(),
 ) *Aggregator {
 	return &Aggregator{
@@ -74,8 +67,7 @@ func New(
 		clientset:  clientset,
 		namespace:  namespace,
 		mirrorName: mirrorName,
-		bootstrap:  admin.BootstrapCaddyfile(),
-		admin:      admin.BootstrapAdmin(),
+		bootstrap:  bootstrap,
 		enqueue:    enqueue,
 	}
 }
@@ -150,33 +142,9 @@ func (a *Aggregator) merge() (Snapshot, error) {
 			"\n# ---- End external from ", source, " ----\n",
 		)
 	}
-	size := 0
-	for _, part := range parts {
-		size += len(part)
-	}
-	if size > 100<<20 {
-		return Snapshot{}, fmt.Errorf("merged Caddyfile would be %d bytes, exceeding the Caddy admin limit", size)
-	}
 	merged := strings.Join(parts, "")
-	boot := bootSnapshot{caddyfile: merged, revision: a.revision}
-	if size > corev1.MaxSecretSize {
-		var buf bytes.Buffer
-		writer := gzip.NewWriter(&buf)
-		if _, err := strings.NewReader(merged).WriteTo(writer); err != nil {
-			return Snapshot{}, err
-		}
-		if err := writer.Close(); err != nil {
-			return Snapshot{}, err
-		}
-		if buf.Len()+len(a.bootstrap) > corev1.MaxSecretSize {
-			return Snapshot{}, fmt.Errorf("compressed boot snapshot would exceed the ConfigMap limit of %d bytes", corev1.MaxSecretSize)
-		}
-		boot.caddyfile = a.bootstrap
-		boot.compressed = buf.Bytes()
-	}
-	boot.hash = a.snapshotHash(boot)
 	digest := sha256.Sum256([]byte(merged))
-	return Snapshot{Caddyfile: merged, Digest: hex.EncodeToString(digest[:]), Revision: a.revision, boot: boot}, nil
+	return Snapshot{Caddyfile: merged, Digest: hex.EncodeToString(digest[:]), Revision: a.revision}, nil
 }
 
 func (a *Aggregator) InitializeMirror(ctx context.Context) error {
@@ -189,13 +157,10 @@ func (a *Aggregator) InitializeMirror(ctx context.Context) error {
 	var accepted bootSnapshot
 	if err == nil {
 		accepted.caddyfile = mirror.Data[caddy.CaddyfileKey]
-		accepted.compressed = mirror.BinaryData[gzipKey]
 		accepted.hash = mirror.Annotations[annotationSnapshotHash]
 	}
-	unfiltered := accepted.caddyfile == a.admin && a.bootstrap != a.admin && len(accepted.compressed) == 0
-	if unfiltered || accepted.caddyfile == "" || accepted.hash != a.snapshotHash(accepted) {
-		accepted = bootSnapshot{caddyfile: a.bootstrap}
-		accepted.hash = a.snapshotHash(accepted)
+	if accepted.caddyfile == "" || accepted.hash != a.snapshotHash(accepted.caddyfile) {
+		accepted = bootSnapshot{caddyfile: a.bootstrap, hash: a.snapshotHash(a.bootstrap)}
 		if err := a.publishMirror(ctx, accepted); err != nil {
 			return err
 		}
@@ -207,11 +172,9 @@ func (a *Aggregator) InitializeMirror(ctx context.Context) error {
 	return nil
 }
 
-func (a *Aggregator) snapshotHash(snapshot bootSnapshot) string {
-	h := sha256.New()
-	h.Write([]byte(a.admin + "\x00" + snapshot.caddyfile))
-	h.Write(snapshot.compressed)
-	return hex.EncodeToString(h.Sum(nil)[:8])
+func (a *Aggregator) snapshotHash(caddyfile string) string {
+	digest := sha256.Sum256([]byte(a.bootstrap + "\x00" + caddyfile))
+	return hex.EncodeToString(digest[:8])
 }
 
 func (a *Aggregator) IsMirrorCurrent(mirror *corev1.ConfigMap) bool {
@@ -221,7 +184,7 @@ func (a *Aggregator) IsMirrorCurrent(mirror *corev1.ConfigMap) bool {
 			return false
 		}
 	}
-	return mirror.Annotations[annotationSnapshotHash] == accepted.hash && mirror.Data[caddy.CaddyfileKey] == accepted.caddyfile && bytes.Equal(mirror.BinaryData[gzipKey], accepted.compressed)
+	return mirror.Annotations[annotationSnapshotHash] == accepted.hash && mirror.Data[caddy.CaddyfileKey] == accepted.caddyfile
 }
 
 func (a *Aggregator) currentAccepted() bootSnapshot {
@@ -230,38 +193,22 @@ func (a *Aggregator) currentAccepted() bootSnapshot {
 	return a.accepted
 }
 
-func (a *Aggregator) RecordLoad(snapshot Snapshot) bool {
+func (a *Aggregator) Accept(snapshot Snapshot) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if snapshot.Revision <= a.loaded.revision {
+	if snapshot.Revision <= a.accepted.revision {
 		return false
 	}
-	a.loaded = snapshot.boot
-	if len(a.loaded.compressed) == 0 {
-		a.accepted = a.loaded
+	if len(snapshot.Caddyfile) > corev1.MaxSecretSize {
+		log.Warn().Int("bytes", len(snapshot.Caddyfile)).Msg("Configuration does not fit the boot ConfigMap; a node that starts cold serves the previous one until it is pushed")
+		return false
 	}
+	a.accepted = bootSnapshot{caddyfile: snapshot.Caddyfile, hash: a.snapshotHash(snapshot.Caddyfile), revision: snapshot.Revision}
 	return true
 }
 
-func (a *Aggregator) NeedsCompressedBoot() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.loaded.compressed)+len(a.accepted.compressed) > 0
-}
-
-func (a *Aggregator) PendingCompression() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.loaded.revision > a.accepted.revision
-}
-
-func (a *Aggregator) PublishMirror(ctx context.Context, allowCompressed bool) error {
-	a.mu.Lock()
-	if allowCompressed && a.loaded.revision > a.accepted.revision {
-		a.accepted = a.loaded
-	}
-	accepted := a.accepted
-	a.mu.Unlock()
+func (a *Aggregator) PublishMirror(ctx context.Context) error {
+	accepted := a.currentAccepted()
 	if accepted.caddyfile == "" {
 		return fmt.Errorf("boot ConfigMap %s has not been initialized", a.mirrorName)
 	}
@@ -273,9 +220,6 @@ func (a *Aggregator) publishMirror(ctx context.Context, accepted bootSnapshot) e
 		WithLabels(caddy.BootConfigLabels()).
 		WithAnnotations(map[string]string{annotationSnapshotHash: accepted.hash}).
 		WithData(map[string]string{caddy.CaddyfileKey: accepted.caddyfile})
-	if len(accepted.compressed) > 0 {
-		apply.WithBinaryData(map[string][]byte{gzipKey: accepted.compressed})
-	}
 	ctx, cancel := context.WithTimeout(ctx, mirrorPublishTimeout)
 	defer cancel()
 	if _, err := a.clientset.CoreV1().ConfigMaps(a.namespace).Apply(

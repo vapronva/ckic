@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -19,7 +18,6 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/pflag"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -41,9 +39,6 @@ type options struct {
 	kubeconfigPath    string
 	logLevel          string
 	healthBindAddress string
-	loadBalancerMode  string
-	imagePullPolicy   string
-	externalEndpoints []string
 	leaderElection    leaderElectionOptions
 	controller        controller.Config
 }
@@ -67,9 +62,10 @@ func main() {
 }
 
 func run(opts options) error {
-	cfg, err := opts.resolveControllerConfig()
-	if err != nil {
-		return fmt.Errorf("invalid configuration: %w", err)
+	cfg := opts.controller
+	var err error
+	if cfg.Namespace, err = resolveNamespace(cfg.Namespace); err != nil {
+		return err
 	}
 	clientset, err := kubernetesClient(opts.kubeconfigPath)
 	if err != nil {
@@ -95,27 +91,15 @@ func run(opts options) error {
 func parseFlags() options {
 	var opts options
 	cfg := &opts.controller
-	deploy := &cfg.Deploy
 	le := &opts.leaderElection
 	pflag.StringVar(&opts.kubeconfigPath, "kubeconfig", "", "Path to kubeconfig file")
-	pflag.StringVar(&cfg.NodeLabel, "node-label", "ckic.cmld.ru/enabled=true", "Kubernetes label selector used to choose managed nodes (empty for all nodes)")
 	pflag.StringVar(&cfg.BaseConfigMapName, "config-map", "caddy-config", "ConfigMap containing Caddy configuration")
 	pflag.StringVar(&cfg.Namespace, "namespace", "", "Namespace for managed Caddy resources, ConfigMaps and leases (defaults to CKIC_NAMESPACE or the in-cluster service account namespace)")
 	pflag.DurationVar(&cfg.ConfigResyncInterval, "config-resync-interval", 0, "Periodically re-push the merged Caddyfile to all instances even when unchanged (0 disables; e.g. 5m)")
 	pflag.BoolVar(&cfg.ForceReload, "force-reload", false, "Force Caddy to reload on every push even when the config is unchanged")
 	pflag.StringVar(&opts.healthBindAddress, "health-bind-address", ":8081", "Address where health and readiness probes are served (set empty to disable)")
 	pflag.StringVar(&opts.logLevel, "log-level", "info", "Log level (trace, debug, info, warn, error, fatal, panic, disabled)")
-	pflag.StringVar(&deploy.CaddyImage, "caddy-image", "docker.horse/oss-images/zerossl-caddy/caddy:2.11.9-alpine", "Caddy image (format image:tag)")
-	pflag.StringVar(&opts.imagePullPolicy, "image-pull-policy", "IfNotPresent", "ImagePullPolicy for deployed Caddy pods (Always, IfNotPresent, Never)")
-	pflag.BoolVar(&deploy.PrePullImage, "prepull-image", true, "Pre-pull a new Caddy image on every node before restarting any of them")
-	pflag.StringVar(&opts.loadBalancerMode, "loadbalancer-mode", "none", "LoadBalancer strategy: none, or cilium (one LB per node)")
-	pflag.StringVar(&deploy.EnvSecretName, "env-secret", "", "Name of the Kubernetes Secret to use for environment variables")
-	pflag.StringSliceVar(&deploy.EnvSecretKeys, "env-keys", nil, "Keys from the Secret to use as environment variables")
-	pflag.StringVar(&deploy.DataVolumePVC, "data-pvc", "", "Name of PVC to use for the /data volume (defaults to HostPath if empty)")
-	pflag.StringVar(&deploy.ConfigVolumePVC, "config-pvc", "", "Name of PVC to use for the /config volume (defaults to HostPath if empty)")
-	pflag.StringArrayVar(&opts.externalEndpoints, "external-endpoints", nil, "External endpoints for nodes (format: nodeName=ip1,ip2,...)")
-	pflag.BoolVar(&deploy.UseHostNetwork, "use-host-network", false, "Use hostNetwork for Caddy pods")
-	pflag.StringVar(&deploy.CaddyAdminOriginKey, "caddy-admin-origin-key", "", "Origin the Caddy admin API requires on every request; required with --use-host-network")
+	pflag.StringVar(&cfg.CaddyAdminOriginKey, "caddy-admin-origin-key", "", "Origin the Caddy admin API requires on every request")
 	pflag.BoolVar(&cfg.ExternalEnable, "external-enable", false, "Enable external namespace ConfigMap aggregation")
 	pflag.StringVar(&cfg.ExternalLabel, "external-label", "ckic.cmld.ru/aggregate=true", "Label selector for external ConfigMaps")
 	pflag.StringSliceVar(&cfg.ExternalAllowNamespaces, "external-allow-namespaces", nil, "Only aggregate ConfigMaps from these namespaces (empty allows all)")
@@ -131,61 +115,6 @@ func parseFlags() options {
 		log.Fatal().Msg("Unexpected positional argument. Use --flag=false to disable a boolean flag")
 	}
 	return opts
-}
-
-func (o options) resolveControllerConfig() (controller.Config, error) {
-	cfg := o.controller
-	switch o.loadBalancerMode {
-	case "none":
-	case "cilium":
-		cfg.Deploy.EnableCiliumLB = true
-	default:
-		return cfg, fmt.Errorf("invalid loadbalancer mode %q (want none or cilium)", o.loadBalancerMode)
-	}
-	switch policy := corev1.PullPolicy(o.imagePullPolicy); policy {
-	case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
-		cfg.Deploy.ImagePullPolicy = policy
-	default:
-		return cfg, fmt.Errorf("invalid image pull policy %q (want Always, IfNotPresent, or Never)", o.imagePullPolicy)
-	}
-	endpoints, err := parseExternalEndpoints(o.externalEndpoints)
-	if err != nil {
-		return cfg, err
-	}
-	cfg.ExternalEndpoints = endpoints
-	cfg.Namespace, err = resolveNamespace(cfg.Namespace)
-	return cfg, err
-}
-
-func parseExternalEndpoints(endpoints []string) (map[string][]string, error) {
-	result := make(map[string][]string)
-	for _, endpoint := range endpoints {
-		nodeName, addresses, ok := strings.Cut(endpoint, "=")
-		if !ok {
-			return nil, fmt.Errorf("--external-endpoints: invalid endpoint %q; expected format 'nodeName=ip1,ip2,...'", endpoint)
-		}
-		nodeName = strings.TrimSpace(nodeName)
-		if errs := content.IsDNS1123Subdomain(nodeName); len(errs) > 0 {
-			return nil, fmt.Errorf("--external-endpoints: invalid Kubernetes node name %q: %s", nodeName, strings.Join(errs, "; "))
-		}
-		if errs := content.IsLabelValue(nodeName); len(errs) > 0 {
-			return nil, fmt.Errorf("--external-endpoints: node %q cannot be used as an instance label: %s", nodeName, strings.Join(errs, "; "))
-		}
-		for rawIP := range strings.SplitSeq(addresses, ",") {
-			ip := strings.TrimSpace(rawIP)
-			parsed := net.ParseIP(ip)
-			if parsed == nil {
-				return nil, fmt.Errorf("--external-endpoints: invalid IP address %q for node %q", ip, nodeName)
-			}
-			if !parsed.IsGlobalUnicast() {
-				return nil, fmt.Errorf("--external-endpoints: IP address %q for node %q must be unicast and cannot be unspecified, loopback or link-local", ip, nodeName)
-			}
-			if canonical := parsed.String(); !slices.Contains(result[nodeName], canonical) {
-				result[nodeName] = append(result[nodeName], canonical)
-			}
-		}
-	}
-	return result, nil
 }
 
 func setupLogger(level string) error {

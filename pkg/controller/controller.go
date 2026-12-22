@@ -16,11 +16,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
-	appsinformers "k8s.io/client-go/informers/apps/v1"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
-	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -30,14 +27,12 @@ import (
 )
 
 type Config struct {
-	Deploy                  caddy.DeployOptions
-	NodeLabel               string
+	CaddyAdminOriginKey     string
 	BaseConfigMapName       string
 	BootConfigMapName       string
 	Namespace               string
 	ConfigResyncInterval    time.Duration
 	ForceReload             bool
-	ExternalEndpoints       map[string][]string
 	ExternalEnable          bool
 	ExternalLabel           string
 	ExternalAllowNamespaces []string
@@ -45,93 +40,81 @@ type Config struct {
 }
 
 const (
-	mirrorKey            = "mirror/publish"
-	rolloutKey           = "rollout/next"
-	workerCount          = 4
-	reconcileTimeout     = 5 * time.Minute
-	informerResync       = 10 * time.Minute
-	rolloutPollInterval  = 5 * time.Second
-	prePullRetryInterval = time.Minute
-	namespaceField       = "metadata.namespace"
+	mirrorKey        = "mirror/publish"
+	workerCount      = 4
+	reconcileTimeout = time.Minute
+	informerResync   = 10 * time.Minute
+	namespaceField   = "metadata.namespace"
 )
-
-type pushTarget struct {
-	node string
-	port int32
-}
 
 type pushRecord struct {
 	digest      string
 	containerID string
+	generations int
 }
 
 type Controller struct {
-	config         Config
-	aggregator     *aggregator.Aggregator
-	informers      []cache.SharedIndexInformer
-	nodes          cache.SharedIndexInformer
-	nodeLister     corev1listers.NodeLister
-	deployLister   appsv1listers.DeploymentNamespaceLister
-	podLister      corev1listers.PodNamespaceLister
-	cacheSyncs     []cache.DoneChecker
-	synced         atomic.Bool
-	queue          workqueue.TypedRateLimitingInterface[string]
-	pendingApply   sync.Map
-	templateHashes sync.Map
-	pushState      sync.Map
-	pushFn         func(ctx context.Context, pod caddy.Pod, caddyfile string) error
+	config     Config
+	client     kubernetes.Interface
+	aggregator *aggregator.Aggregator
+	informers  []cache.SharedIndexInformer
+	pods       cache.SharedIndexInformer
+	podLister  corev1listers.PodNamespaceLister
+	cacheSyncs []cache.DoneChecker
+	synced     atomic.Bool
+	queue      workqueue.TypedRateLimitingInterface[string]
+	pushState  sync.Map
+	pushFn     func(ctx context.Context, podIP, caddyfile string) error
 }
 
-func NewController(clientset kubernetes.Interface, config Config) (*Controller, error) {
-	config, selector, err := validateConfig(config)
+func NewController(client kubernetes.Interface, config Config) (*Controller, error) {
+	config, err := validateConfig(config)
 	if err != nil {
 		return nil, err
 	}
-	warnAboutExposure(config, selector)
-	config.Deploy.Clientset = clientset
-	config.Deploy.Namespace = config.Namespace
-	config.Deploy.BootConfigMapName = config.BootConfigMapName
-	admin := caddy.NewAdmin(config.Deploy.CaddyAdminOriginKey, config.ForceReload)
+	if config.CaddyAdminOriginKey == "" {
+		log.Warn().Msg("The Caddy admin API on :2019 has no origin key; only a NetworkPolicy keeps other pods from replacing its configuration")
+	}
+	admin := caddy.NewAdmin(config.CaddyAdminOriginKey, config.ForceReload)
 	c := &Controller{
 		config: config,
-		queue:  workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
+		client: client,
+		queue:  workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[string](5*time.Millisecond, 2*time.Second)),
 		pushFn: admin.Load,
 	}
-	c.aggregator = aggregator.New(clientset, config.Namespace, config.BootConfigMapName, admin, c.enqueueManagedNodes)
-	if err := c.setupInformers(clientset, selector.String()); err != nil {
+	c.aggregator = aggregator.New(client, config.Namespace, config.BootConfigMapName, admin.BootstrapCaddyfile(), c.enqueueNodes)
+	if err := c.setupInformers(client); err != nil {
 		c.queue.ShutDown()
 		return nil, err
 	}
 	return c, nil
 }
 
-func validateConfig(config Config) (Config, labels.Selector, error) {
-	selector, err := labels.Parse(config.NodeLabel)
-	if err != nil {
-		return config, nil, fmt.Errorf("invalid node label selector %q: %w", config.NodeLabel, err)
-	}
+func validateConfig(config Config) (Config, error) {
 	if config.ConfigResyncInterval < 0 {
-		return config, nil, errors.New("config resync interval cannot be negative")
+		return config, errors.New("config resync interval cannot be negative")
 	}
-	if err := config.Deploy.Validate(); err != nil {
-		return config, nil, err
+	if config.CaddyAdminOriginKey != "" {
+		if errs := content.IsDNS1123Subdomain(strings.ToLower(config.CaddyAdminOriginKey)); len(errs) > 0 {
+			return config, fmt.Errorf("invalid admin origin key: %s", strings.Join(errs, "; "))
+		}
 	}
 	if config.ExternalEnable {
 		externalSelector, err := labels.Parse(config.ExternalLabel)
 		if err != nil {
-			return config, nil, fmt.Errorf("invalid external label selector %q: %w", config.ExternalLabel, err)
+			return config, fmt.Errorf("invalid external label selector %q: %w", config.ExternalLabel, err)
 		}
 		if externalSelector.Empty() {
-			return config, nil, errors.New("external label selector must not be empty")
+			return config, errors.New("external label selector must not be empty")
 		}
 		config.ExternalLabel = externalSelector.String()
 		for _, namespace := range slices.Concat(config.ExternalAllowNamespaces, config.ExternalDenyNamespaces) {
 			if err := caddy.ValidateName("external namespace", namespace, content.IsDNS1123Label); err != nil {
-				return config, nil, err
+				return config, err
 			}
 		}
 		if len(externalNamespaces(config)) == 0 {
-			return config, nil, errors.New("every allowed external namespace is denied or is the manager namespace")
+			return config, errors.New("every allowed external namespace is denied or is the manager namespace")
 		}
 	}
 	if err := errors.Join(
@@ -139,44 +122,12 @@ func validateConfig(config Config) (Config, labels.Selector, error) {
 		caddy.ValidateName("base ConfigMap name", config.BaseConfigMapName, content.IsDNS1123Subdomain),
 		caddy.ValidateName("boot ConfigMap name", config.BootConfigMapName, content.IsDNS1123Subdomain),
 	); err != nil {
-		return config, nil, err
+		return config, err
 	}
 	if config.BootConfigMapName == config.BaseConfigMapName {
-		return config, nil, errors.New("external aggregated config name must differ from the base config-map name")
+		return config, errors.New("external aggregated config name must differ from the base config-map name")
 	}
-	return config, selector, nil
-}
-
-func warnAboutExposure(config Config, selector labels.Selector) {
-	if !config.Deploy.UseHostNetwork && config.Deploy.CaddyAdminOriginKey == "" {
-		log.Warn().Msg("The Caddy admin API on :2019 has no origin key; only a NetworkPolicy keeps other pods from replacing its configuration")
-	}
-	if canNodeSelfEnroll(selector) {
-		log.Warn().Str("selector", selector.String()).
-			Msg("Kubelets can set this node selector's labels on their own Node; select on a node-restriction.kubernetes.io label so a compromised node cannot enroll itself")
-	}
-}
-
-func canNodeSelfEnroll(selector labels.Selector) bool {
-	requirements, _ := selector.Requirements()
-	if len(requirements) == 0 {
-		return false
-	}
-	for _, requirement := range requirements {
-		switch requirement.Operator() {
-		case selection.NotEquals, selection.NotIn, selection.DoesNotExist:
-			continue
-		}
-		if isNodeRestrictionLabel(requirement.Key()) {
-			return false
-		}
-	}
-	return true
-}
-
-func isNodeRestrictionLabel(key string) bool {
-	domain, _, hasDomain := strings.Cut(key, "/")
-	return hasDomain && (domain == corev1.LabelNamespaceNodeRestriction || strings.HasSuffix(domain, "."+corev1.LabelNamespaceNodeRestriction))
+	return config, nil
 }
 
 func externalNamespaces(config Config) []string {
@@ -201,24 +152,16 @@ func externalFieldSelector(config Config) string {
 	return fields.AndSelectors(excluded...).String()
 }
 
-func (c *Controller) setupInformers(client kubernetes.Interface, selector string) error {
+func (c *Controller) setupInformers(client kubernetes.Interface) error {
 	ns := c.config.Namespace
-	c.nodes = coreinformers.NewFilteredNodeInformer(client, informerResync, nil, func(opts *metav1.ListOptions) {
-		opts.LabelSelector = selector
+	c.pods = coreinformers.NewFilteredPodInformer(client, ns, informerResync, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, func(opts *metav1.ListOptions) {
+		opts.LabelSelector = caddy.ManagedLabel
 	})
-	deployments := appsinformers.NewDeploymentInformer(client, ns, informerResync, nil)
-	pods := coreinformers.NewPodInformer(client, ns, informerResync, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	c.nodeLister = corev1listers.NewNodeLister(c.nodes.GetIndexer())
-	c.deployLister = appsv1listers.NewDeploymentLister(deployments.GetIndexer()).Deployments(ns)
-	c.podLister = corev1listers.NewPodLister(pods.GetIndexer()).Pods(ns)
-	managed := c.managedObjectHandler()
+	c.podLister = corev1listers.NewPodLister(c.pods.GetIndexer()).Pods(ns)
 	configs := c.configMapHandler()
 	err := errors.Join(
-		c.register(c.nodes, managed),
+		c.register(c.pods, c.podHandler()),
 		c.register(coreinformers.NewConfigMapInformer(client, ns, informerResync, nil), configs),
-		c.register(deployments, managed),
-		c.register(pods, managed),
-		c.register(coreinformers.NewServiceInformer(client, ns, informerResync, nil), managed),
 	)
 	if err != nil || !c.config.ExternalEnable {
 		return err
@@ -256,17 +199,6 @@ func (c *Controller) register(informer cache.SharedIndexInformer, handler cache.
 	c.informers = append(c.informers, informer)
 	c.cacheSyncs = append(c.cacheSyncs, registration.HasSyncedChecker())
 	return nil
-}
-
-func (c *Controller) enqueueApply(name string) {
-	if name == "" {
-		return
-	}
-	c.pendingApply.Store(name, struct{}{})
-	c.queue.Add(name)
-	if c.aggregator.PendingCompression() {
-		c.queue.Add(mirrorKey)
-	}
 }
 
 func (c *Controller) configMapHandler() cache.ResourceEventHandler {
@@ -311,34 +243,16 @@ func (c *Controller) configMapHandler() cache.ResourceEventHandler {
 	}
 }
 
-func (c *Controller) managedObjectHandler() cache.ResourceEventHandler {
-	owner := func(obj any) string {
+func (c *Controller) podHandler() cache.ResourceEventHandler {
+	enqueue := func(obj any) {
 		if deleted, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-			if deleted.Obj == nil && !strings.Contains(deleted.Key, "/") {
-				return deleted.Key
-			}
 			obj = deleted.Obj
 		}
-		switch object := obj.(type) {
-		case *corev1.Node:
-			return object.Name
-		case metav1.Object:
-			return caddy.ManagedNodeName(object)
+		if pod, ok := obj.(*corev1.Pod); ok && pod.Spec.NodeName != "" {
+			c.queue.Add(pod.Spec.NodeName)
 		}
-		return ""
 	}
-	enqueue := func(obj any) { c.enqueueApply(owner(obj)) }
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: enqueue,
-		UpdateFunc: func(old, obj any) {
-			previous, current := owner(old), owner(obj)
-			if previous != current {
-				c.enqueueApply(previous)
-			}
-			c.enqueueApply(current)
-		},
-		DeleteFunc: enqueue,
-	}
+	return cache.ResourceEventHandlerFuncs{AddFunc: enqueue, UpdateFunc: func(_, obj any) { enqueue(obj) }, DeleteFunc: enqueue}
 }
 
 func (c *Controller) Run(ctx context.Context) error {
@@ -364,6 +278,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		})
 	}
+	wg.Go(func() { c.retireDeployments(ctx) })
 	if c.config.ConfigResyncInterval > 0 {
 		logger.Info().Dur("interval", c.config.ConfigResyncInterval).Msg("Periodic config re-push enabled")
 		wg.Go(func() { c.runConfigResync(stopCh) })
@@ -389,11 +304,17 @@ func (c *Controller) runConfigResync(stopCh <-chan struct{}) {
 	}
 }
 
-func (c *Controller) enqueueManagedNodes() {
+func (c *Controller) enqueueNodes() {
 	if !c.synced.Load() {
 		return
 	}
-	for _, name := range c.nodes.GetStore().ListKeys() {
-		c.queue.Add(name)
+	pods, err := c.podLister.List(labels.Everything())
+	if err != nil {
+		return
+	}
+	for _, pod := range pods {
+		if pod.Spec.NodeName != "" {
+			c.queue.Add(pod.Spec.NodeName)
+		}
 	}
 }

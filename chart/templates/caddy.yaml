@@ -1,0 +1,211 @@
+{{- $handover := include "ckic-manager.handover" . }}
+{{- $caddy := printf "%s-caddy" (include "ckic-manager.fullname" .) }}
+{{- $origin := printf "http://%s.caddy-admin-api.ckic.cmld.ru" .Values.config.caddyAdminOriginKey }}
+---
+kind: DaemonSet
+apiVersion: apps/v1
+
+metadata:
+  name: caddy
+  labels:
+    {{- include "ckic-manager.labels" . | nindent 4 }}
+
+spec:
+  minReadySeconds: 30
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      ckic.cmld.ru/type: caddy
+  template:
+    metadata:
+      labels:
+        app: caddy
+        ckic.cmld.ru/caddy-managed: "true"
+        ckic.cmld.ru/type: caddy
+    spec:
+      {{- if .Values.config.nodeLabel }}
+      nodeSelector:
+        {{- range splitList "," .Values.config.nodeLabel }}
+        {{- if not (regexMatch "^ *[^ =!()]+ *==? *[^ =!()]* *$" .) }}{{ fail (printf "config.nodeLabel must be key=value pairs, got %q" .) }}{{ end }}
+        {{ first (splitList "=" .) | trim }}: {{ last (splitList "=" .) | trim | quote }}
+        {{- end }}
+      {{- end }}
+      priorityClassName: system-node-critical
+      {{- if $handover }}
+      serviceAccountName: {{ $caddy }}
+      terminationGracePeriodSeconds: 3600
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
+      {{- if .Values.config.useHostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caddy
+          image: {{ .Values.config.caddyImage | quote }}
+          imagePullPolicy: {{ .Values.config.imagePullPolicy }}
+          {{- if $handover }}
+          command: [caddy, run, --takeover, /run/caddy, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+          startupProbe:
+            exec:
+              command: [test, -e, /tmp/caddy-ready]
+            periodSeconds: 1
+            failureThreshold: 600
+          {{- else }}
+          startupProbe:
+            httpGet:
+              path: /config/apps/http/http_port
+              port: 2019
+              {{- if .Values.config.caddyAdminOriginKey }}
+              httpHeaders:
+                - name: Origin
+                  value: {{ $origin | quote }}
+              {{- end }}
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 200
+          {{- end }}
+          env:
+            {{- if $handover }}
+            - name: CADDY_STORAGE
+              value: kubernetes
+            - name: CADDY_ADMIN_ORIGIN
+              value: {{ $origin | quote }}
+            {{- end }}
+            {{- range .Values.config.secretEnvKeys }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.config.secretName }}
+                  key: {{ . }}
+            {{- end }}
+            - name: CKIC_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            {{- toYaml .Values.config.caddyResources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              add: [NET_ADMIN, NET_BIND_SERVICE]
+              drop: [ALL]
+          volumeMounts:
+            - name: boot
+              mountPath: /etc/caddy
+              readOnly: true
+            - name: data
+              mountPath: /data
+            {{- if $handover }}
+            - name: run
+              mountPath: /run/caddy
+            {{- else }}
+            - name: config
+              mountPath: /config
+            {{- end }}
+      volumes:
+        - name: boot
+          configMap:
+            name: {{ .Values.config.external.aggregatedConfigName }}
+        {{- $volumes := ternary (dict "data" "" "run" "") (dict "data" .Values.config.dataVolumePVC "config" .Values.config.configVolumePVC) (not (not $handover)) }}
+        {{- range $name, $claim := $volumes }}
+        - name: {{ $name }}
+          {{- if $claim }}
+          persistentVolumeClaim:
+            claimName: {{ $claim }}
+          {{- else }}
+          hostPath:
+            path: /opt/cmld/caddy/{{ $name }}
+            type: DirectoryOrCreate
+          {{- end }}
+        {{- end }}
+{{- if $handover }}
+---
+kind: ServiceAccount
+apiVersion: v1
+
+metadata:
+  name: {{ $caddy }}
+  labels:
+    {{- include "ckic-manager.labels" . | nindent 4 }}
+{{- $claim := and .Values.config.dataVolumePVC (not (contains "--takeover" (toJson (lookup "apps/v1" "DaemonSet" .Release.Namespace "caddy")))) (lookup "v1" "PersistentVolumeClaim" .Release.Namespace .Values.config.dataVolumePVC) }}
+{{- range $hook := ternary (list false true) (list false) (not (not $claim)) }}
+{{- $name := ternary (printf "%s-seed" $caddy) $caddy $hook }}
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+
+metadata:
+  name: {{ $name }}
+  {{- if $hook }}
+  annotations: { helm.sh/hook: "pre-install,pre-upgrade", helm.sh/hook-weight: "-1", helm.sh/hook-delete-policy: "before-hook-creation,hook-succeeded" }
+  {{- end }}
+
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+
+metadata:
+  name: {{ $name }}
+  {{- if $hook }}
+  annotations: { helm.sh/hook: "pre-install,pre-upgrade", helm.sh/hook-weight: "-1", helm.sh/hook-delete-policy: "before-hook-creation,hook-succeeded" }
+  {{- end }}
+
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+
+subjects:
+  - kind: ServiceAccount
+    name: {{ ternary "default" $caddy $hook }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- if $claim }}
+---
+kind: Job
+apiVersion: batch/v1
+
+metadata:
+  name: {{ $caddy }}-seed
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: seed
+          image: {{ .Values.config.caddyImage | quote }}
+          imagePullPolicy: {{ .Values.config.imagePullPolicy }}
+          command: [caddy, storage, seed, --from, /data/caddy]
+          env:
+            - name: CADDY_STORAGE
+              value: kubernetes
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.config.dataVolumePVC }}
+{{- end }}
+{{- end }}
