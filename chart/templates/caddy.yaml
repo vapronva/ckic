@@ -123,7 +123,7 @@ spec:
             claimName: {{ $claim }}
           {{- else }}
           hostPath:
-            path: /opt/cmld/caddy/{{ $name }}
+            path: {{ ternary "/run/ckic-caddy" "/opt/cmld/caddy/data" (eq $name "run") }}
             type: DirectoryOrCreate
           {{- end }}
         {{- end }}

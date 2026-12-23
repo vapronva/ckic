@@ -31,6 +31,7 @@ import (
 const (
 	probeTimeout        = 10 * time.Second
 	leaderRunErrTimeout = 30 * time.Second
+	releaseTimeout      = 5 * time.Second
 )
 
 var errLeaderElectionLost = errors.New("leader election lost")
@@ -173,12 +174,13 @@ func runWithLeaderElection(
 	defer cancel()
 	var leading atomic.Bool
 	runErrCh := make(chan error, 1)
+	lease := &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Name: le.leaseName, Namespace: namespace},
+		Client:     clientset.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{Identity: identity},
+	}
 	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock: &resourcelock.LeaseLock{
-			LeaseMeta:  metav1.ObjectMeta{Name: le.leaseName, Namespace: namespace},
-			Client:     clientset.CoordinationV1(),
-			LockConfig: resourcelock.ResourceLockConfig{Identity: identity},
-		},
+		Lock:          lease,
 		LeaseDuration: le.leaseDuration,
 		RenewDeadline: le.renewDeadline,
 		RetryPeriod:   le.retryPeriod,
@@ -219,6 +221,9 @@ func runWithLeaderElection(
 	var runErr error
 	select {
 	case runErr = <-runErrCh:
+		if ctx.Err() != nil && runErr == nil && ctrl.Settled() {
+			release(lease)
+		}
 	case <-time.After(leaderRunErrTimeout):
 		log.Warn().Msg("Controller did not stop in time after leadership ended")
 	}
@@ -229,6 +234,19 @@ func runWithLeaderElection(
 		return nil
 	}
 	return errLeaderElectionLost
+}
+
+func release(lease *resourcelock.LeaseLock) {
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	record, _, err := lease.Get(ctx)
+	if err == nil && record.HolderIdentity == lease.Identity() {
+		record.HolderIdentity, record.LeaseDurationSeconds = "", 1
+		err = lease.Update(ctx, *record)
+	}
+	if err != nil {
+		log.Warn().Err(err).Msg("Leadership was not released; the next manager waits for the lease to expire")
+	}
 }
 
 func resolveNamespace(flagValue string) (string, error) {

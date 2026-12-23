@@ -24,6 +24,8 @@ const (
 var (
 	adminListen       = ":" + strconv.Itoa(adminPort)
 	ErrConfigRejected = errors.New("configuration rejected")
+	ErrLoadUncertain  = errors.New("configuration may still be applied")
+	errOriginRefused  = fmt.Errorf("%w: admin origin refused", ErrConfigRejected)
 )
 
 type Admin struct {
@@ -44,6 +46,9 @@ func NewAdmin(originKey string, forceReload bool) *Admin {
 }
 
 func adminOrigin(originKey string) string {
+	if originKey == "" {
+		return ""
+	}
 	return "http://" + originKey + ".caddy-admin-api.ckic.cmld.ru"
 }
 
@@ -54,9 +59,17 @@ func (a *Admin) BootstrapCaddyfile() string {
 	return fmt.Sprintf("{\n\tadmin %s {\n\t\torigins %s\n\t\tenforce_origin\n\t}\n}\n", adminListen, adminOrigin(a.originKey))
 }
 
-func (a *Admin) Load(ctx context.Context, podIP, caddyfile string) error {
+func (a *Admin) Load(ctx context.Context, pod Pod, caddyfile string) error {
+	err := a.load(ctx, pod.IP, adminOrigin(a.originKey), caddyfile)
+	if errors.Is(err, errOriginRefused) && pod.Origin != "" {
+		return a.load(ctx, pod.IP, pod.Origin, caddyfile)
+	}
+	return err
+}
+
+func (a *Admin) load(ctx context.Context, podIP, origin, caddyfile string) error {
 	adminURL := "http://" + net.JoinHostPort(podIP, strconv.Itoa(adminPort))
-	body, err := a.post(ctx, adminURL+"/adapt", "text/caddyfile", strings.NewReader(caddyfile))
+	body, err := a.post(ctx, adminURL+"/adapt", origin, "text/caddyfile", strings.NewReader(caddyfile))
 	if err != nil {
 		return err
 	}
@@ -69,7 +82,10 @@ func (a *Admin) Load(ctx context.Context, podIP, caddyfile string) error {
 	if err := a.checkAdminReachable(adaptation.Result); err != nil {
 		return err
 	}
-	_, err = a.post(ctx, adminURL+"/load", "application/json", bytes.NewReader(adaptation.Result))
+	_, err = a.post(ctx, adminURL+"/load", origin, "application/json", bytes.NewReader(adaptation.Result))
+	if err != nil && !errors.Is(err, ErrConfigRejected) {
+		return fmt.Errorf("%w: %w", ErrLoadUncertain, err)
+	}
 	return err
 }
 
@@ -97,14 +113,14 @@ func (a *Admin) checkAdminReachable(config json.RawMessage) error {
 	return nil
 }
 
-func (a *Admin) post(ctx context.Context, targetURL, contentType string, payload io.Reader) ([]byte, error) {
+func (a *Admin) post(ctx context.Context, targetURL, origin, contentType string, payload io.Reader) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, payload)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	if a.originKey != "" {
-		req.Header.Set("Origin", adminOrigin(a.originKey))
+	if origin != "" {
+		req.Header.Set("Origin", origin)
 	}
 	if a.forceReload && req.URL.Path == "/load" {
 		req.Header.Set("Cache-Control", "must-revalidate")
@@ -122,10 +138,15 @@ func (a *Admin) post(ctx context.Context, targetURL, contentType string, payload
 		return body, nil
 	}
 	detail := string(body)
-	if a.originKey != "" {
-		detail = strings.ReplaceAll(detail, a.originKey, "<redacted>")
+	for _, secret := range []string{origin, a.originKey} {
+		if secret != "" {
+			detail = strings.ReplaceAll(detail, secret, "<redacted>")
+		}
 	}
 	failure := fmt.Sprintf("caddy %s returned HTTP %d: %s", req.URL.Path, resp.StatusCode, detail[:min(len(detail), errorBodyLimit)])
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: %s", errOriginRefused, failure)
+	}
 	if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
 		return nil, fmt.Errorf("%w: %s", ErrConfigRejected, failure)
 	}

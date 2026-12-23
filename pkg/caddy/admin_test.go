@@ -76,9 +76,12 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 			defer transport.CloseIdleConnections()
 			admin := NewAdmin("key", test.forceReload)
 			admin.client.Transport = transport
-			err := admin.Load(t.Context(), "192.0.2.1", "config")
+			err := admin.Load(t.Context(), Pod{IP: "192.0.2.1"}, "config")
 			if (err != nil) != test.wantError || errors.Is(err, ErrConfigRejected) != test.wantRejected {
 				t.Fatalf("Load = %v, want error=%v rejected=%v", err, test.wantError, test.wantRejected)
+			}
+			if uncertain := test.wantError && !test.wantRejected && test.wantLoads == 1; errors.Is(err, ErrLoadUncertain) != uncertain {
+				t.Fatalf("Load = %v, want uncertain=%v", err, uncertain)
 			}
 			if loads.Load() != test.wantLoads {
 				t.Fatalf("loads = %d, want %d", loads.Load(), test.wantLoads)
@@ -91,4 +94,45 @@ func TestLoadPushesAdaptedJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadUsesThePodsOriginWhenTheConfiguredOneIsRefused(t *testing.T) {
+	t.Parallel()
+	const enforced = `{"admin":{"listen":":2019","enforce_origin":true,"origins":["http://new.caddy-admin-api.ckic.cmld.ru"]}}`
+	for _, test := range []struct{ name, key, config, accepts, podOrigin, wantLoads string }{
+		{"pod started with the previous key", "new", enforced, adminOrigin("old"), adminOrigin("old"), "/adapt /load"},
+		{"process already on the new key", "new", enforced, adminOrigin("new"), adminOrigin("old"), "/adapt /load"},
+		{"key removed", "", `{"admin":{"listen":":2019"}}`, adminOrigin("old"), adminOrigin("old"), "/adapt /load"},
+		{"neither key", "new", enforced, adminOrigin("other"), adminOrigin("old"), ""},
+		{"pod without a key", "new", enforced, adminOrigin("old"), "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var accepted []string
+			admin := NewAdmin(test.key, false)
+			admin.client.Transport = roundTrip(func(request *http.Request) *http.Response {
+				recorder := httptest.NewRecorder()
+				if request.Header.Get("Origin") != test.accepts {
+					http.Error(recorder, "client is not allowed to access from origin '"+request.Header.Get("Origin")+"'", http.StatusForbidden)
+					return recorder.Result()
+				}
+				accepted = append(accepted, request.URL.Path)
+				_, _ = io.WriteString(recorder, `{"result":`+test.config+`}`)
+				return recorder.Result()
+			})
+			err := admin.Load(t.Context(), Pod{IP: "192.0.2.1", Origin: test.podOrigin}, "config")
+			if got := strings.Join(accepted, " "); got != test.wantLoads || (err != nil) != (test.wantLoads == "") {
+				t.Fatalf("accepted %q with %v, want %q", got, err, test.wantLoads)
+			}
+			if err != nil && (!errors.Is(err, ErrConfigRejected) || strings.Contains(err.Error(), "http://")) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+type roundTrip func(*http.Request) *http.Response
+
+func (r roundTrip) RoundTrip(request *http.Request) (*http.Response, error) {
+	return r(request), nil
 }

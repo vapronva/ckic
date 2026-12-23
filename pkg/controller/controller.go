@@ -64,7 +64,8 @@ type Controller struct {
 	synced     atomic.Bool
 	queue      workqueue.TypedRateLimitingInterface[string]
 	pushState  sync.Map
-	pushFn     func(ctx context.Context, podIP, caddyfile string) error
+	uncertain  atomic.Bool
+	pushFn     func(ctx context.Context, pod caddy.Pod, caddyfile string) error
 }
 
 func NewController(client kubernetes.Interface, config Config) (*Controller, error) {

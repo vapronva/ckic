@@ -76,7 +76,7 @@ func (c *Controller) reconcileNode(ctx context.Context, node string) error {
 	if pushed, _ := c.pushState.Load(node); pushed == record {
 		return nil
 	}
-	err = c.pushFn(ctx, pod.IP, snapshot.Caddyfile)
+	err = c.pushFn(ctx, pod, snapshot.Caddyfile)
 	if errors.Is(err, caddy.ErrConfigRejected) {
 		log.Error().Err(err).Str("node", node).Str("pod", pod.Name).
 			Msg("Caddy rejected the configuration; retrying on the next change or resync")
@@ -84,6 +84,9 @@ func (c *Controller) reconcileNode(ctx context.Context, node string) error {
 	}
 	if err != nil {
 		c.pushState.Delete(node)
+		if errors.Is(err, caddy.ErrLoadUncertain) {
+			c.uncertain.Store(true)
+		}
 		return err
 	}
 	log.Info().Str("node", node).Str("pod", pod.Name).Msg("Updated Caddy configuration")
@@ -92,6 +95,10 @@ func (c *Controller) reconcileNode(ctx context.Context, node string) error {
 		c.queue.Add(mirrorKey)
 	}
 	return nil
+}
+
+func (c *Controller) Settled() bool {
+	return !c.uncertain.Load()
 }
 
 func (c *Controller) forceConfigResync() {

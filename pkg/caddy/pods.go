@@ -15,11 +15,13 @@ const (
 	labelType     = "ckic.cmld.ru/type"
 	typeCaddy     = "caddy"
 	containerName = "caddy"
+	originEnv     = "CADDY_ADMIN_ORIGIN"
 )
 
 type Pod struct {
 	Name        string
 	IP          string
+	Origin      string
 	ContainerID string
 }
 
@@ -53,7 +55,18 @@ func Serving(pods []*corev1.Pod) (Pod, bool) {
 	if chosen == nil {
 		return Pod{}, false
 	}
-	return Pod{Name: chosen.Name, IP: chosen.Status.PodIP, ContainerID: runningContainer(chosen)}, true
+	return Pod{Name: chosen.Name, IP: chosen.Status.PodIP, Origin: originOf(chosen), ContainerID: runningContainer(chosen)}, true
+}
+
+func originOf(pod *corev1.Pod) string {
+	for _, container := range pod.Spec.Containers {
+		for _, variable := range container.Env {
+			if container.Name == containerName && variable.Name == originEnv {
+				return variable.Value
+			}
+		}
+	}
+	return ""
 }
 
 func runningContainer(pod *corev1.Pod) string {

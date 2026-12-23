@@ -50,10 +50,10 @@ func TestReconcileNodePushesOnlyWhenNeeded(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pushes []string
-	c.pushFn = func(_ context.Context, _, merged string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, merged string) error {
 		pushes = append(pushes, merged)
 		if merged == "timeout\n" {
-			return context.DeadlineExceeded
+			return caddy.ErrLoadUncertain
 		}
 		if merged == "rejected\n" {
 			return caddy.ErrConfigRejected
@@ -108,12 +108,18 @@ func TestReconcileNodePushesOnlyWhenNeeded(t *testing.T) {
 		t.Fatal("rejected or oversized config replaced the last loaded boot snapshot")
 	}
 	c.aggregator.RemoveExternal("team/large")
+	if !c.Settled() {
+		t.Fatal("not settled although every load was answered")
+	}
 	c.aggregator.UpdateBase("timeout")
-	if err := c.reconcileNode(t.Context(), "node1"); !errors.Is(err, context.DeadlineExceeded) {
+	if err := c.reconcileNode(t.Context(), "node1"); !errors.Is(err, caddy.ErrLoadUncertain) {
 		t.Fatalf("load error = %v", err)
 	}
 	c.aggregator.UpdateBase("changed")
 	reconcile("restore previous config after uncertain load", 9)
+	if c.Settled() {
+		t.Fatal("an unanswered load was forgotten")
+	}
 }
 
 func TestRunWaitsForBaseAndPushesAllConfigFragments(t *testing.T) {
@@ -130,7 +136,7 @@ func TestRunWaitsForBaseAndPushesAllConfigFragments(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushed := make(chan string, 1)
-	c.pushFn = func(_ context.Context, _, config string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, config string) error {
 		select {
 		case pushed <- config:
 		default:
@@ -186,7 +192,7 @@ func TestBootSnapshotKeepsLoadedConfigAcrossWriteFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushes := 0
-	c.pushFn = func(_ context.Context, _, merged string) error {
+	c.pushFn = func(_ context.Context, _ caddy.Pod, merged string) error {
 		pushes++
 		if merged != "loaded\n" {
 			return caddy.ErrConfigRejected
