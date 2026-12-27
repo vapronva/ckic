@@ -1,13 +1,13 @@
-{{- $shared := and (not .Values.config.useHostNetwork) (eq .Values.loadBalancer.mode "shared") }}
-{{- $proxyProtocol := and $shared (eq .Values.loadBalancer.clientIP "proxy-protocol") }}
+{{- $proxied := and (not .Values.hostNetwork) (eq .Values.loadBalancer.clientIP "proxy-protocol") }}
+{{- $http3 := or .Values.hostNetwork (and .Values.loadBalancer.enableUDP (not $proxied)) }}
 ---
 kind: ConfigMap
 apiVersion: v1
 
 metadata:
-  name: {{ .Values.config.configMapName | quote }}
+  name: {{ .Release.Name }}
   labels:
-    {{- include "ckic-manager.labels" . | nindent 4 }}
+    {{- include "ckic.labels" . | nindent 4 }}
 
 data:
   {{- with .Values.caddyConfig }}
@@ -16,37 +16,19 @@ data:
       {{- if .debug }}
       debug
       {{- end }}
-      http_port 80
-      https_port 443
-      admin :2019 {
-        {{- if $.Values.config.caddyAdminOriginKey }}
-        origins http://{{ $.Values.config.caddyAdminOriginKey }}.caddy-admin-api.ckic.cmld.ru
-        enforce_origin
-        {{- end }}
-      }
-      log {
-        output stdout
-        format json
-      }
-      grace_period {{ .gracePeriod }}
-      {{- with .issuer }}
+      persist_config off
+      grace_period {{ sub (int $.Values.terminationGracePeriodSeconds) 600 }}s
+      storage kubernetes
+      key_type p256
       cert_issuer acme {
-        {{- . | trim | nindent 8 }}
+        {{- .issuer | nindent 8 }}
       }
-      {{- else }}
-      cert_issuer acme
-      {{- end }}
-      acme_ca https://acme-v02.api.letsencrypt.org/directory
       servers {
         max_header_size 5MB
         enable_full_duplex
         keepalive_interval 30s
-        {{- if and $shared (or $proxyProtocol (not $.Values.loadBalancer.enableUDP)) }}
-        protocols h1 h2 h2c
-        {{- else }}
-        protocols h1 h2 h2c h3
-        {{- end }}
-        {{- if $proxyProtocol }}
+        protocols h1 h2 h2c{{ ternary " h3" "" $http3 }}
+        {{- if $proxied }}
         listener_wrappers {
           proxy_protocol {
             allow {{ $.Values.loadBalancer.trustedProxyCIDRs }}
@@ -54,15 +36,17 @@ data:
           tls
         }
         {{- end }}
-        {{- with .servers }}
-        {{ . | nindent 8 }}
-        {{- end }}
+        {{- .servers | nindent 8 }}
       }
-      order coraza_waf first
       order request_id before header
       order replace after encode
       {{ .global | nindent 6 }}
-      {{ .global_optional | nindent 6 }}
+      {{ .extraGlobal | nindent 6 }}
+      admin unix//run/ckic/admin.sock
+    }
+
+    http://:2019 {
+      metrics /metrics
     }
 
     :8170 {
@@ -76,6 +60,4 @@ data:
     }
 
     {{ .caddyfile | nindent 4 }}
-
-    {{ .caddyfile_optional | nindent 4 }}
   {{- end }}

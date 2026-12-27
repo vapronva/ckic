@@ -1,37 +1,37 @@
 # CKIC
 
-> Amateur Kubernetes operator that runs a dedicated [Caddy](https://caddyserver.com) instance on every selected node and keeps each instance's configuration continuously in sync.
+> Amateur Kubernetes ingress that runs [Caddy](https://caddyserver.com) on every selected node, keeps its configuration in sync and replaces it without refusing a connection.
 
 ## Operating
 
-Run CKIC in a dedicated namespace: a `--takeover` Caddy, and the `default` service account while the seed hook runs, can read and write every Secret in it. The chart runs Caddy as one DaemonSet, and the manager merges, pushes and mirrors its configuration. \
-The chart defaults are my cluster's, with PowerDNS for ACME and volume claims that already exist, so override `config` and `caddyConfig`.
+Run CKIC in a dedicated namespace, because its pods read and write every Secret there, and override `caddy` and `caddyConfig`, whose defaults are my cluster's.
 
-A labelled external ConfigMap from any other namespace is merged into every Caddy's configuration unless `config.external.allowNamespaces` narrows the set. \
-The admin API on TCP 2019 can replace the whole configuration. Set `config.caddyAdminOriginKey` and restrict the port to the manager and, without takeover, the kubelet's startup probe. \
-The manager reverts edits to the boot ConfigMap, and a rejected configuration has to be fixed in the ConfigMap it came from.
-
-## Replacing Caddy
-
-With `config.useHostNetwork` and `-streams` in `config.caddyImage`, pods run `caddy run --takeover /run/caddy`: a new pod takes over the old one's listeners and configuration, and the old one gets an hour to drain, so install without `--wait` or `--atomic`. Certificates then live in Secrets, which a Helm hook first seeds from an existing `config.dataVolumePVC`. Any other pair of pods only overlaps, and the old one's connections end with it. Per-node Deployments and Services from before 0.46 are removed once the node's DaemonSet pod is ready.
+The `Caddyfile` of every ConfigMap labelled `ckic.cmld.ru/aggregate=true` is merged into every Caddy's configuration, and a change that Caddy rejects is left out and reported as an Event. \
+An update starts the new pod beside the old one, which gets up to an hour to finish its connections; only the `master-streams` image of [zerossl-caddy](https://git.horse/oss-images/zerossl-caddy) keeps HTTP/3 through it.
 
 ## Technical Structure
 
 ```mermaid
 flowchart LR
-    subgraph Chart["<b>Helm chart</b>"]
-        Caddy["<b>Caddy</b><br/>DaemonSet on labelled nodes"]
-        Base[("<b>base</b><br/><code>ConfigMap</code>")]
+    ConfigMaps[("<b>base</b> + <b>labelled</b><br/><code>ConfigMap</code>s")]
+    Secrets[("certificates + locks<br/><code>Secret</code>s")]
+    Events["<b>Events</b><br/>rejected changes"]
+    Clients(["<b>Clients</b>"])
+    subgraph Node["<b>Every selected node</b>"]
+        direction LR
+        subgraph New["<b>Pod</b>"]
+            direction TB
+            Agent["<b><code>ckic</code></b> (PID 1)<br/>merge + load + restart a dead or frozen Caddy<br/>holds copies of the listening sockets"]
+            Caddy["<b>Caddy</b>"]
+            Agent -->|"<code>/run/ckic/admin.sock</code>"| Caddy
+        end
+        Old["<b>Old pod</b>, only during an update<br/>finishes its connections"]
+        Ports{{"<b>shared ports</b> (host network)<br/><code>SO_REUSEPORT</code> + <code>tcp_migrate_req</code>"}}
+        Ports --> Caddy
+        Ports -.->|"until it hands over"| Old
     end
-    subgraph Manager["<b><code>ckic-manager</code></b> (leader only)"]
-        Aggregator["<b><code>pkg/aggregator</code></b><br/>merge base + external <code>Caddyfile</code>s"]
-        Controller["<b><code>pkg/controller</code></b><br/>push once per change and container, retry with backoff"]
-        Admin["<b><code>pkg/caddy</code></b><br/>adapt, check the admin endpoint, load"]
-    end
-    Externals[("<b>external</b><br/>labelled <code>ConfigMap</code>s")]
-    Mirror[("<b>accepted boot config</b><br/><code>ConfigMap</code>")]
-    Base --> Aggregator
-    Externals --> Aggregator
-    Aggregator --> Controller --> Admin -->|"pod IP, TCP 2019"| Caddy
-    Controller -->|"after a successful load"| Mirror -.->|"cold start"| Caddy
+    ConfigMaps -->|"watched"| Agent
+    Agent -->|"report"| Events
+    Caddy <-->|"<code>storage kubernetes</code>"| Secrets
+    Clients -->|"host network or one<br/><code>LoadBalancer</code> Service"| Ports
 ```

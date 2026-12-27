@@ -12,8 +12,8 @@ include:
   - component: $CI_SERVER_FQDN/ci/golang/test@2
   - component: $CI_SERVER_FQDN/ci/docker/build-and-scan@4
     inputs:
-      name: manager
-      image: manager
+      name: node
+      image: node
       tags: latest,$CI_COMMIT_REF_NAME
       architectures: linux/amd64,linux/arm64
       rules_changes:
@@ -23,10 +23,6 @@ include:
         - go.sum
         - "**/*.go"
         - $CI_CONFIG_PATH
-  - component: $CI_SERVER_FQDN/ci/golang/build-binaries@2
-    inputs:
-      working_dir: cmd/manager
-      binary_name: ckic-manager
   - component: $CI_SERVER_FQDN/ci/helm-chart/lint@1
     inputs:
       job_name: validate + lint (helm chart)

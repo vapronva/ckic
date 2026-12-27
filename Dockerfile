@@ -24,7 +24,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o ckic-manager ./cmd/manager
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o ckic ./cmd/ckic
 
 FROM docker.io/library/alpine:3
 
@@ -36,6 +36,6 @@ COPY --from=tools /usr/local/bin/pkg-base-setup /usr/local/bin/
 
 RUN pkg-base-setup
 
-COPY --from=build /usr/src/app/ckic/ckic-manager /usr/bin/ckic-manager
+COPY --from=build /usr/src/app/ckic/ckic /usr/bin/ckic
 
-ENTRYPOINT ["/usr/bin/ckic-manager"]
+ENTRYPOINT ["/usr/bin/ckic"]

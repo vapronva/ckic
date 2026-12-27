@@ -1,123 +1,56 @@
 ---
-replicaCount: 1
-
-updateStrategy:
-  type: Recreate
-  rollingUpdate:
-    maxSurge: 0
-    maxUnavailable: 1
-
 image:
-  repository: docker.horse
-  image: vapronva/ckic/manager
+  repository: docker.horse/vapronva/ckic/node
   tag: ""
-  pullPolicy: IfNotPresent
 
 imagePullSecrets: []
 
-nameOverride: ""
-fullnameOverride: ""
-
-serviceAccount:
-  create: true
-  annotations: {}
-  name: ""
-
-podAnnotations: {}
-
-podSecurityContext:
-  seccompProfile:
-    type: RuntimeDefault
-  runAsNonRoot: true
-  runAsUser: 1000
-  runAsGroup: 1000
-  fsGroup: 1000
-
-securityContext:
-  readOnlyRootFilesystem: true
-  runAsNonRoot: true
-  runAsUser: 1000
-  allowPrivilegeEscalation: false
-  capabilities:
-    drop:
-      - ALL
-  seccompProfile:
-    type: RuntimeDefault
-
-resources:
-  requests:
-    cpu: 50m
-    memory: 32Mi
-  limits:
-    memory: 192Mi
-
-terminationGracePeriodSeconds: 60
-
-adminNetworkPolicy: false
-
-nodeSelector: {}
-tolerations: []
-affinity: {}
-
-leaderElection:
-  enabled: true
-  leaseName: ckic-manager-leader
-  leaseDuration: 15s
-  renewDeadline: 10s
-  retryPeriod: 2s
-
-probes:
-  enabled: true
-  port: 8081
-  livenessInitialDelaySeconds: 15
-  livenessPeriodSeconds: 20
-  readinessInitialDelaySeconds: 5
-  readinessPeriodSeconds: 10
-
-config:
-  nodeLabel: ckic.cmld.ru/enabled=true
-  configMapName: caddy-config
-  configResyncInterval: 0s
-  forceReload: false
-  logLevel: info
-  caddyImage: docker.horse/oss-images/zerossl-caddy/caddy:2.11.9-alpine
-  imagePullPolicy: IfNotPresent
-  caddyResources:
+caddy:
+  image: docker.horse/oss-images/zerossl-caddy/caddy:2.11.9-alpine
+  secretName: caddy-env
+  secretEnvKeys:
+    - ACME_EMAIL
+    - POWERDNS_SERVER_URL
+    - POWERDNS_API_TOKEN
+  resources:
     requests:
       cpu: 250m
       memory: 128Mi
-  useHostNetwork: false
-  caddyAdminOriginKey: ""
-  secretName: caddy-env
-  secretEnvKeys: []
-  dataVolumePVC: caddy-data-lv
-  configVolumePVC: caddy-config-lv
-  externalEndpoints: []
-  external:
-    enable: true
-    label: ckic.cmld.ru/aggregate=true
-    allowNamespaces: []
-    denyNamespaces: []
-    aggregatedConfigName: ckic-caddy-config-working
+
+nodeSelector:
+  ckic.cmld.ru/enabled: "true"
+
+priority: 1000000
+
+manualUpdates: false
+
+closeStreamsOver: 10m
+
+terminationGracePeriodSeconds: 3600
+
+configMaps:
+  label: ckic.cmld.ru/aggregate=true
+  allowNamespaces: []
+  denyNamespaces: []
+
+hostNetwork: false
 
 loadBalancer:
-  mode: cilium
+  enabled: true
   clientIP: proxy-protocol
   proxyProtocolVersion: v2
+  enableUDP: false
   externalTrafficPolicy: ""
   loadBalancerIP: ""
-  enableUDP: false
   trustedProxyCIDRs: 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
   annotations: {}
 
 caddyConfig:
   debug: true
-  gracePeriod: 10s
   servers: ""
   issuer: ""
   global: |
     email {env.ACME_EMAIL}
     acme_dns powerdns {env.POWERDNS_SERVER_URL} {env.POWERDNS_API_TOKEN}
-  global_optional: ""
+  extraGlobal: ""
   caddyfile: ""
-  caddyfile_optional: ""

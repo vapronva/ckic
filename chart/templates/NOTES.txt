@@ -1,41 +1,42 @@
-CKIC manager installed.
+Caddy {{ .Values.caddy.image }} runs on every node {{ with .Values.nodeSelector }}labelled {{ range $key, $value := . }}{{ $key }}={{ $value }} {{ end }}{{ end }}as DaemonSet {{ .Release.Namespace }}/{{ .Release.Name }}.
 
-{{- if .Values.config.useHostNetwork }}
-Restrict TCP 2019 to the manager.
-{{- else if .Values.adminNetworkPolicy }}
-Only the manager may reach Caddy's admin API on :2019; this needs a CNI that enforces NetworkPolicy.
-{{- else if .Values.config.caddyAdminOriginKey }}
-Caddy's admin API on :2019 requires the origin key; adminNetworkPolicy=true also limits it to the manager.
+{{- if .Values.manualUpdates }}
+
+Updates are manual: the new pod waits (0/1 Running) until you delete the old one on its node.
+  kubectl -n {{ .Release.Namespace }} get pods -o wide
+  kubectl -n {{ .Release.Namespace }} delete pod OLD --wait=false
 {{- else }}
-WARNING: any pod can replace Caddy's configuration through :2019. Set config.caddyAdminOriginKey, enable adminNetworkPolicy, or apply your own NetworkPolicy.
+
+An update replaces one node after another. A node is done when its new pod is Ready:
+  kubectl -n {{ .Release.Namespace }} get pods -o wide --watch
+{{- end }}
+Old pods stay "Terminating" for up to {{ div (int .Values.terminationGracePeriodSeconds) 60 }} minutes while they finish open connections. That is normal, but "helm --wait" and "kubectl rollout status" wait for them too.
+
+Site configurations that Caddy rejects are left out and reported as Events:
+  kubectl get events -A --field-selector reason=Rejected
+
+{{- if .Values.configMaps.allowNamespaces }}
+
+Labelled ConfigMaps ({{ .Values.configMaps.label }}) are taken from: {{ join ", " .Values.configMaps.allowNamespaces }}
+{{- else }}
+
+WARNING: anyone who can create a ConfigMap labelled {{ .Values.configMaps.label }} in any namespace{{ with .Values.configMaps.denyNamespaces }} except {{ join ", " . }}{{ end }} changes what every Caddy serves. Narrow it with configMaps.allowNamespaces.
 {{- end }}
 
-{{- if and .Values.config.useHostNetwork (ne .Values.loadBalancer.mode "none") }}
+{{- if .Values.hostNetwork }}
 
-config.useHostNetwork is true, so loadBalancer.mode ({{ .Values.loadBalancer.mode }}) is ignored and the manager runs with --loadbalancer-mode=none.
-hostNetwork exposes Caddy directly on host ports; a managed LoadBalancer Service would be redundant and is disabled.
-{{- end }}
+WARNING: with hostNetwork, metrics (:2019/metrics) and the health page (:8170) are open on every node address. Block both ports from untrusted networks.
+{{- else if .Values.loadBalancer.enabled }}
 
-LoadBalancer mode: {{ if .Values.config.useHostNetwork }}none (hostNetwork){{ else }}{{ .Values.loadBalancer.mode }}{{ end }}
-
-{{- if and (eq .Values.loadBalancer.mode "shared") (not .Values.config.useHostNetwork) }}
-
-A single shared LoadBalancer Service "caddy-loadbalancer" fronts all Caddy pods.
-Client-IP profile: {{ .Values.loadBalancer.clientIP }}
-externalTrafficPolicy: {{ .Values.loadBalancer.externalTrafficPolicy | default (ternary "Cluster" "Local" (eq .Values.loadBalancer.clientIP "proxy-protocol")) }}
-Watch the external address: kubectl --namespace {{ .Release.Namespace }} get services caddy-loadbalancer --watch=false
-
+One LoadBalancer Service serves all pods. Its address:
+  kubectl -n {{ .Release.Namespace }} get service caddy-loadbalancer
 {{- if eq .Values.loadBalancer.clientIP "proxy-protocol" }}
+Clients are known by PROXY protocol {{ .Values.loadBalancer.proxyProtocolVersion }}; HTTP/3 is off in this mode.
+{{- if contains "10.0.0.0/8" .Values.loadBalancer.trustedProxyCIDRs }}
 
-PROXY protocol {{ .Values.loadBalancer.proxyProtocolVersion }}; HTTP/3 is disabled in this profile.
-{{- if eq .Values.loadBalancer.trustedProxyCIDRs "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7" }}
-WARNING: loadBalancer.trustedProxyCIDRs is the default private-range list, so any pod can send a PROXY header and choose its client IP. Set it to the load balancer or node source ranges.
+WARNING: loadBalancer.trustedProxyCIDRs contains 10.0.0.0/8, so any pod can send a PROXY header and choose its client IP. Set it to the addresses of the load balancer or the nodes.
 {{- end }}
-{{- else if .Values.loadBalancer.enableUDP }}
-
-HTTP/3 is enabled on UDP 443. The load balancer provider must support mixed TCP/UDP Services.
 {{- else }}
-
-HTTP/3 is disabled because loadBalancer.enableUDP is false.
+HTTP/3 is {{ ternary "on (UDP 443); the provider must support TCP and UDP in one Service" "off; loadBalancer.enableUDP turns it on" .Values.loadBalancer.enableUDP }}.
 {{- end }}
 {{- end }}

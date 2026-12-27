@@ -1,0 +1,217 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "tag"
+      ]
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "caddy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "secretName": {
+          "type": "string"
+        },
+        "secretEnvKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "uniqueItems": true
+        },
+        "resources": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "image",
+        "secretName",
+        "secretEnvKeys",
+        "resources"
+      ]
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "priority": {
+      "type": "integer",
+      "maximum": 1000000000
+    },
+    "manualUpdates": {
+      "type": "boolean"
+    },
+    "closeStreamsOver": {
+      "type": "string",
+      "pattern": "^([0-9]+(h|m|s))+$"
+    },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 660
+    },
+    "configMaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allowNamespaces": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          },
+          "uniqueItems": true
+        },
+        "denyNamespaces": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "label",
+        "allowNamespaces",
+        "denyNamespaces"
+      ]
+    },
+    "hostNetwork": {
+      "type": "boolean"
+    },
+    "loadBalancer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "clientIP": {
+          "enum": [
+            "local",
+            "proxy-protocol"
+          ]
+        },
+        "proxyProtocolVersion": {
+          "enum": [
+            "v1",
+            "v2"
+          ]
+        },
+        "enableUDP": {
+          "type": "boolean"
+        },
+        "externalTrafficPolicy": {
+          "enum": [
+            "",
+            "Local",
+            "Cluster"
+          ]
+        },
+        "loadBalancerIP": {
+          "type": "string"
+        },
+        "trustedProxyCIDRs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "clientIP",
+        "proxyProtocolVersion",
+        "enableUDP",
+        "externalTrafficPolicy",
+        "loadBalancerIP",
+        "trustedProxyCIDRs",
+        "annotations"
+      ]
+    },
+    "caddyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debug": {
+          "type": "boolean"
+        },
+        "servers": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "global": {
+          "type": "string"
+        },
+        "extraGlobal": {
+          "type": "string"
+        },
+        "caddyfile": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "debug",
+        "servers",
+        "issuer",
+        "global",
+        "extraGlobal",
+        "caddyfile"
+      ]
+    },
+    "global": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "image",
+    "imagePullSecrets",
+    "caddy",
+    "nodeSelector",
+    "priority",
+    "manualUpdates",
+    "closeStreamsOver",
+    "terminationGracePeriodSeconds",
+    "configMaps",
+    "hostNetwork",
+    "loadBalancer",
+    "caddyConfig"
+  ]
+}

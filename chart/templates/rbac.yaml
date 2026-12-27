@@ -1,67 +1,95 @@
-{{- if .Values.serviceAccount.create -}}
-{{- if .Values.config.external.enable }}
 ---
-kind: ClusterRole
-apiVersion: rbac.authorization.k8s.io/v1
+kind: ServiceAccount
+apiVersion: v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . | toYaml }}
+  name: {{ .Release.Name }}
   labels:
-    {{- include "ckic-manager.labels" . | nindent 4 }}
-
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["list", "watch"]
-{{- end }}
+    {{- include "ckic.labels" . | nindent 4 }}
 
 ---
 kind: Role
 apiVersion: rbac.authorization.k8s.io/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" . | toYaml }}
+  name: {{ .Release.Name }}
   labels:
-    {{- include "ckic-manager.labels" . | nindent 4 }}
+    {{- include "ckic.labels" . | nindent 4 }}
+
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Release.Name | quote }}]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "ckic.labels" . | nindent 4 }}
+
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}
+
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}
+    namespace: {{ .Release.Namespace }}
+{{- range $namespace := .Values.configMaps.allowNamespaces | default (list "") }}
+{{- if not (has $namespace $.Values.configMaps.denyNamespaces) }}
+{{- $scope := ternary "Role" "ClusterRole" (ne $namespace "") }}
+
+---
+kind: {{ $scope }}
+apiVersion: rbac.authorization.k8s.io/v1
+
+metadata:
+  name: {{ $.Release.Name }}-configmaps
+  {{- with $namespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "ckic.labels" $ | nindent 4 }}
 
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "list", "watch", "create", "patch"]
-  - apiGroups: [""]
-    resources: ["pods"]
     verbs: ["list", "watch"]
   - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["list", "delete"]
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    verbs: ["list", "delete"]
-  {{- if .Values.leaderElection.enabled }}
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "create", "update"]
-  {{- end }}
-
-{{- range $kind := ternary (list "ClusterRole" "Role") (list "Role") .Values.config.external.enable }}
+    resources: ["events"]
+    verbs: ["create"]
 
 ---
-kind: {{ $kind }}Binding
+kind: {{ $scope }}Binding
 apiVersion: rbac.authorization.k8s.io/v1
 
 metadata:
-  name: {{ include "ckic-manager.fullname" $ | toYaml }}
+  name: {{ $.Release.Name }}-configmaps
+  {{- with $namespace }}
+  namespace: {{ . }}
+  {{- end }}
   labels:
-    {{- include "ckic-manager.labels" $ | nindent 4 }}
+    {{- include "ckic.labels" $ | nindent 4 }}
 
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: {{ $kind }}
-  name: {{ include "ckic-manager.fullname" $ | toYaml }}
+  kind: {{ $scope }}
+  name: {{ $.Release.Name }}-configmaps
 
 subjects:
   - kind: ServiceAccount
-    name: {{ include "ckic-manager.serviceAccountName" $ | toYaml }}
-    namespace: {{ $.Release.Namespace | toYaml }}
+    name: {{ $.Release.Name }}
+    namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
