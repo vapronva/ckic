@@ -48,6 +48,7 @@ loadBalancer:
 caddyConfig:
   debug: true
   servers: ""
+  keyType: p384
   issuer: ""
   global: |
     email {env.ACME_EMAIL}

@@ -19,7 +19,7 @@ data:
       persist_config off
       grace_period {{ sub (int $.Values.terminationGracePeriodSeconds) 600 }}s
       storage kubernetes
-      key_type p256
+      key_type {{ .keyType }}
       cert_issuer acme {
         {{- .issuer | nindent 8 }}
       }
